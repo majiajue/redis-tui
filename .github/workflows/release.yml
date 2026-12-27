@@ -1,0 +1,66 @@
+name: Prepare release assets
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-assets-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Match tag to package version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - name: Check release tag
+        run: |
+          if [[ "$GITHUB_REF" != refs/tags/* ]]; then
+            echo "::error::Run this workflow on a version tag."
+            exit 1
+          fi
+          python -B rust-preview/release_assets.py "$GITHUB_REF_NAME"
+
+  verify:
+    needs: version
+    uses: ./.github/workflows/verify.yml
+
+  assets:
+    name: Assemble the verified downloads
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: redis-tui-*-test
+          path: verified
+      - name: Check the digests and assemble release assets
+        run: |
+          python -B rust-preview/release_assets.py "$GITHUB_REF_NAME" --artifacts verified --output release-assets
+          printf 'Release candidate for `%s` from commit `%s`.\n' "$GITHUB_REF_NAME" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          printf 'The macOS archive has a local signature.\n' >> "$GITHUB_STEP_SUMMARY"
+      - name: Store the verified release assets
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: redis-tui-${{ github.ref_name }}-release-assets
+          path: release-assets/
+          if-no-files-found: error
+          retention-days: 30

@@ -3,6 +3,12 @@ set -euo pipefail
 
 macos_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 crate_dir=$(dirname -- "$macos_dir")
+identity=${MACOS_SIGN_IDENTITY:--}
+notary_profile=${MACOS_NOTARY_PROFILE:-}
+if [[ -n "$notary_profile" && "$identity" == "-" ]]; then
+    printf '%s\n' 'MACOS_NOTARY_PROFILE requires a Developer ID Application identity in MACOS_SIGN_IDENTITY.' >&2
+    exit 1
+fi
 output=${1:-"$crate_dir/target/macos"}
 mkdir -p -- "$output"
 output=$(CDPATH= cd -- "$output" && pwd -P)
@@ -49,9 +55,8 @@ for size in 16 32 128 256 512; do
     sips -z "$doubled" "$doubled" "$app_stage/icon.png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil -c icns "$iconset" -o "$resources/AppIcon.icns"
-python3 "$macos_dir/third_party_notices.py" "$manifest" "$resources/Licenses"
+python3 "$crate_dir/third_party_notices.py" "$manifest" "$resources/Licenses" aarch64-apple-darwin x86_64-apple-darwin
 
-identity=${MACOS_SIGN_IDENTITY:--}
 if [[ "$identity" == "-" ]]; then
     sign_options=(--sign -)
 else
@@ -65,7 +70,32 @@ for program in redis-tui-rust RedisTuiLauncher; do
 done
 
 package="Redis-TUI-$version-macOS-universal.zip"
-ditto -c -k --norsrc --keepParent "$app" "$app_stage/$package"
-unzip -tq "$app_stage/$package"
+archive="$app_stage/$package"
+ditto -c -k --norsrc --keepParent "$app" "$archive"
+if [[ -n "$notary_profile" ]]; then
+    xcrun notarytool submit "$archive" --keychain-profile "$notary_profile" --wait \
+        --output-format json > "$app_stage/notary.json"
+    python3 - "$app_stage/notary.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as result:
+    submission = json.load(result)
+if submission.get("status") != "Accepted":
+    raise SystemExit(f"Apple notarization was not accepted. Submission ID: {submission.get('id', 'unknown')}")
+print(f"Apple notarization accepted: {submission.get('id', 'unknown')}")
+PY
+    xcrun stapler staple "$app"
+    ditto -c -k --keepParent "$app" "$app_stage/stapled.zip"
+    ditto -x -k "$app_stage/stapled.zip" "$app_stage/verification"
+    verified_app="$app_stage/verification/Redis TUI.app"
+    xcrun stapler validate "$verified_app"
+    codesign --verify --deep --strict "$verified_app"
+    spctl --assess --type execute --verbose=2 "$verified_app"
+    mv -f -- "$app_stage/stapled.zip" "$archive"
+fi
+unzip -tq "$archive"
+(cd "$app_stage" && shasum -a 256 "$package" > "$package.sha256")
 mv -f -- "$app_stage/$package" "$output/$package"
+mv -f -- "$app_stage/$package.sha256" "$output/$package.sha256"
 printf 'Package: %s\n' "$output/$package"

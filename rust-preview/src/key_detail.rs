@@ -1,15 +1,31 @@
-use std::fmt::Write as _;
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    fmt::{self, Write as _},
+    rc::Rc,
+};
 
 use anyhow::{Context, Result, ensure};
-use redis::{Value, aio::MultiplexedConnection, from_redis_value_ref};
-use tokio::time::timeout;
+use redis::Value;
+use serde::Serialize;
+use tokio::{
+    sync::OnceCell,
+    time::{Instant, timeout, timeout_at},
+};
 
-use crate::redis_scan::{LocatedKey, REQUEST_LIMIT, connect, display_bytes, escape_glob};
+use crate::redis_scan::{
+    LocatedKey, MEMORY_USAGE_SAMPLES, Node, REQUEST_LIMIT, connect, display_bytes, escape_glob,
+};
+use crate::sentinel::is_primary;
+use crate::ssh_transport::RedisConnection;
+use crate::text_preview::TextPreview;
 
 pub const PAGE_SIZE: usize = 20;
+pub(crate) type StreamFields = Vec<(Vec<u8>, Vec<u8>)>;
 const STRING_LIMIT: usize = 64 * 1024;
 const CELL_LIMIT: usize = 256;
 const CURSOR_ROUNDS: usize = 8;
+const CACHED_NODES: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum KeyType {
@@ -59,14 +75,86 @@ pub struct Detail {
     pub key: LocatedKey,
     pub type_name: String,
     pub kind: Option<KeyType>,
-    pub ttl: Option<i64>,
-    pub bytes: Option<u64>,
-    connection: MultiplexedConnection,
+    pub ttl: Reading<i64>,
+    pub bytes: Reading<u64>,
+    connection: RedisConnection,
+    asking: bool,
 }
+
+#[derive(Clone, Copy)]
+pub struct KeyFields {
+    pub ttl: bool,
+    pub memory: bool,
+    pub verify_primary: bool,
+}
+
+impl KeyFields {
+    pub const ALL: Self = Self {
+        ttl: true,
+        memory: true,
+        verify_primary: false,
+    };
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(tag = "status", content = "value", rename_all = "snake_case")]
+pub enum Reading<T> {
+    Read(T),
+    Missing,
+    PermissionDenied,
+    Unavailable,
+    NotRequested,
+}
+
+impl<T: redis::FromRedisValue> Reading<T> {
+    fn from_reply(reply: Option<redis::RedisResult<Value>>) -> Self {
+        match reply {
+            Some(Ok(Value::Nil)) => Self::Missing,
+            Some(Ok(value)) => redis::from_redis_value(value).map_or(Self::Unavailable, Self::Read),
+            Some(Err(error)) if error.code() == Some("NOPERM") => Self::PermissionDenied,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+impl<T: Copy> Reading<T> {
+    pub fn value(self) -> Option<T> {
+        match self {
+            Self::Read(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn is_complete(self) -> bool {
+        matches!(self, Self::Read(_) | Self::NotRequested)
+    }
+}
+
+#[derive(Debug)]
+pub struct MissingKey;
+
+impl fmt::Display for MissingKey {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str("Key 不存在或已经过期")
+    }
+}
+
+impl std::error::Error for MissingKey {}
+
+#[derive(Debug)]
+pub struct PrimaryUnconfirmed;
+
+impl fmt::Display for PrimaryUnconfirmed {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str("无法确认 Redis 读取来自主节点")
+    }
+}
+
+impl std::error::Error for PrimaryUnconfirmed {}
 
 pub enum Content {
     Text {
-        text: String,
+        preview: TextPreview,
         json: bool,
         truncated: bool,
     },
@@ -79,50 +167,191 @@ pub struct Page {
     pub next: Option<Position>,
 }
 
-impl Detail {
-    pub async fn open(key: LocatedKey) -> Result<Self> {
-        timeout(REQUEST_LIMIT, Self::open_inner(key))
-            .await
-            .context("读取 Key 详情超时")?
+type ConnectionSlot = Rc<OnceCell<RedisConnection>>;
+
+#[derive(Default)]
+pub struct MetadataConnections {
+    nodes: RefCell<VecDeque<(Node, ConnectionSlot)>>,
+}
+
+impl MetadataConnections {
+    fn slot(&self, node: &Node) -> ConnectionSlot {
+        let mut nodes = self.nodes.borrow_mut();
+        let index = nodes
+            .iter()
+            .position(|(configured, _)| configured.same_connection_config(node));
+        let slot = index
+            .and_then(|index| nodes.remove(index))
+            .map_or_else(|| Rc::new(OnceCell::new()), |(_, slot)| slot);
+        nodes.push_front((node.clone(), slot.clone()));
+        nodes.truncate(CACHED_NODES);
+        slot
     }
 
-    async fn open_inner(key: LocatedKey) -> Result<Self> {
-        let mut connection = connect(&key.node).await?;
-        let replies: Vec<redis::RedisResult<Value>> = redis::pipe()
-            .ignore_errors()
-            .cmd("TYPE")
-            .arg(&key.key)
-            .cmd("TTL")
-            .arg(&key.key)
-            .cmd("MEMORY")
+    fn discard(&self, rejected: &ConnectionSlot) {
+        self.nodes
+            .borrow_mut()
+            .retain(|(_, slot)| !Rc::ptr_eq(slot, rejected));
+    }
+
+    async fn read(
+        &self,
+        key: &LocatedKey,
+        fields: KeyFields,
+    ) -> Result<(RedisConnection, Metadata)> {
+        let deadline = Instant::now() + REQUEST_LIMIT;
+        let mut recovered = false;
+        loop {
+            let slot = self.slot(&key.node);
+            let result: Result<_> = timeout_at(deadline, async {
+                let mut connection = slot.get_or_try_init(|| connect(&key.node)).await?.clone();
+                let metadata =
+                    Detail::read_metadata(&key.key, false, fields, &mut connection).await?;
+                Ok((connection, metadata))
+            })
+            .await
+            .context("读取 Key 详情超时")
+            .and_then(|result| result);
+            if let Err(error) = &result
+                && slot.get().is_some()
+            {
+                let disconnected = error
+                    .downcast_ref::<redis::RedisError>()
+                    .is_some_and(redis::RedisError::is_io_error);
+                if disconnected || error.is::<tokio::time::error::Elapsed>() {
+                    self.discard(&slot);
+                }
+                // Sentinel must resolve the service again before retrying a lost connection.
+                if disconnected && !fields.verify_primary && !recovered && Instant::now() < deadline
+                {
+                    recovered = true;
+                    continue;
+                }
+            }
+            return result;
+        }
+    }
+}
+
+struct Metadata {
+    type_name: String,
+    kind: Option<KeyType>,
+    ttl: Reading<i64>,
+    bytes: Reading<u64>,
+}
+
+impl Detail {
+    pub async fn open(
+        key: LocatedKey,
+        asking: bool,
+        fields: KeyFields,
+        connections: Option<&MetadataConnections>,
+    ) -> Result<Self> {
+        // ASKING is connection-local state. Keep redirected reads off the shared connections.
+        let (connection, metadata) = if let Some(connections) = connections.filter(|_| !asking) {
+            connections.read(&key, fields).await?
+        } else {
+            timeout(REQUEST_LIMIT, async {
+                let mut connection = connect(&key.node).await?;
+                let metadata =
+                    Self::read_metadata(&key.key, asking, fields, &mut connection).await?;
+                Ok::<_, anyhow::Error>((connection, metadata))
+            })
+            .await
+            .context("读取 Key 详情超时")??
+        };
+        Ok(Self {
+            key,
+            type_name: metadata.type_name,
+            kind: metadata.kind,
+            ttl: metadata.ttl,
+            bytes: metadata.bytes,
+            connection,
+            asking,
+        })
+    }
+
+    async fn read_metadata(
+        key: &[u8],
+        asking: bool,
+        fields: KeyFields,
+        connection: &mut RedisConnection,
+    ) -> Result<Metadata> {
+        let mut pipeline = redis::pipe();
+        pipeline.ignore_errors();
+        let mut kind = redis::cmd("TYPE");
+        kind.arg(key);
+        let mut ttl = redis::cmd("TTL");
+        ttl.arg(key);
+        let mut memory = redis::cmd("MEMORY");
+        memory
             .arg("USAGE")
-            .arg(&key.key)
+            .arg(key)
             .arg("SAMPLES")
-            .arg(5)
-            .query_async(&mut connection)
-            .await?;
+            .arg(MEMORY_USAGE_SAMPLES);
+        for command in [
+            Some(kind),
+            fields.ttl.then_some(ttl),
+            fields.memory.then_some(memory),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if asking {
+                pipeline.cmd("ASKING");
+            }
+            pipeline.add_command(command);
+        }
+        if fields.verify_primary {
+            pipeline.cmd("ROLE");
+        }
+        let mut replies: Vec<redis::RedisResult<Value>> = pipeline.query_async(connection).await?;
+        if fields.verify_primary {
+            let role = replies
+                .pop()
+                .ok_or(PrimaryUnconfirmed)?
+                .context(PrimaryUnconfirmed)?;
+            if !is_primary(&role) {
+                return Err(PrimaryUnconfirmed.into());
+            }
+        }
+        let replies = if asking {
+            let mut result = Vec::new();
+            let mut replies = replies.into_iter();
+            while let Some(asking) = replies.next() {
+                let response = replies
+                    .next()
+                    .context("Redis 未返回迁移中的 Key 查询结果")?;
+                result.push(asking.and(response));
+            }
+            result
+        } else {
+            replies
+        };
         let mut replies = replies.into_iter();
         let type_name: String =
             redis::from_redis_value(replies.next().context("Redis 未返回 Key 类型")??)?;
-        ensure!(type_name != "none", "Key 不存在或已经过期");
+        if type_name == "none" {
+            return Err(MissingKey.into());
+        }
         let kind = KeyType::ALL
             .into_iter()
             .find(|kind| kind.name() == type_name);
-        let ttl = replies
-            .next()
-            .and_then(Result::ok)
-            .and_then(|value| from_redis_value_ref(&value).ok());
-        let bytes = replies
-            .next()
-            .and_then(Result::ok)
-            .and_then(|value| from_redis_value_ref(&value).ok());
-        Ok(Self {
-            key,
+        let ttl = if fields.ttl {
+            Reading::from_reply(replies.next())
+        } else {
+            Reading::NotRequested
+        };
+        let bytes = if fields.memory {
+            Reading::from_reply(replies.next())
+        } else {
+            Reading::NotRequested
+        };
+        Ok(Metadata {
             type_name,
             kind,
             ttl,
             bytes,
-            connection,
         })
     }
 
@@ -130,6 +359,45 @@ impl Detail {
         timeout(REQUEST_LIMIT, self.page_inner(start, hash_filter))
             .await
             .context("读取详情页超时")?
+    }
+
+    async fn query<T: redis::FromRedisValue>(
+        &self,
+        connection: &mut RedisConnection,
+        command: &redis::Cmd,
+    ) -> Result<T> {
+        if !self.asking {
+            return Ok(command.query_async(connection).await?);
+        }
+        // ASKING applies to just the following command on this connection.
+        let (_, value): ((), T) = redis::pipe()
+            .cmd("ASKING")
+            .add_command(command.clone())
+            .query_async(connection)
+            .await?;
+        Ok(value)
+    }
+
+    pub(crate) async fn stream_command<T: redis::FromRedisValue>(
+        &self,
+        command: &redis::Cmd,
+    ) -> Result<T> {
+        ensure!(self.kind == Some(KeyType::Stream), "请先打开 Stream Key");
+        let result = timeout(
+            REQUEST_LIMIT,
+            self.query(&mut self.connection.clone(), command),
+        )
+        .await
+        .context("读取 Stream 状态超时")?;
+        if result
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<redis::RedisError>())
+            .is_some_and(|error| error.code() == Some("NOPERM"))
+        {
+            anyhow::bail!("当前 ACL 用户没有读取权限");
+        }
+        result
     }
 
     async fn page_inner(&self, start: &Position, filter: &str) -> Result<Page> {
@@ -142,18 +410,21 @@ impl Detail {
         };
         match kind {
             KeyType::String => {
-                let value: Vec<u8> = redis::cmd("GETRANGE")
-                    .arg(&self.key.key)
-                    .arg(0)
-                    .arg(STRING_LIMIT)
-                    .query_async(&mut connection)
+                let value: Vec<u8> = self
+                    .query(
+                        &mut connection,
+                        redis::cmd("GETRANGE")
+                            .arg(&self.key.key)
+                            .arg(0)
+                            .arg(STRING_LIMIT),
+                    )
                     .await?;
                 let truncated = value.len() > STRING_LIMIT;
                 let value = &value[..value.len().min(STRING_LIMIT)];
                 let (text, json) = string_preview(value, truncated);
                 Ok(Page {
                     content: Content::Text {
-                        text,
+                        preview: TextPreview::new(text),
                         json,
                         truncated,
                     },
@@ -170,7 +441,7 @@ impl Detail {
 
     async fn index_page(
         &self,
-        connection: &mut MultiplexedConnection,
+        connection: &mut RedisConnection,
         start: &Position,
         kind: KeyType,
     ) -> Result<Page> {
@@ -180,11 +451,11 @@ impl Detail {
         };
         let stop = start + PAGE_SIZE;
         let rows = if kind == KeyType::List {
-            let items: Vec<Vec<u8>> = redis::cmd("LRANGE")
-                .arg(&self.key.key)
-                .arg(start)
-                .arg(stop)
-                .query_async(connection)
+            let items: Vec<Vec<u8>> = self
+                .query(
+                    connection,
+                    redis::cmd("LRANGE").arg(&self.key.key).arg(start).arg(stop),
+                )
                 .await?;
             items
                 .into_iter()
@@ -192,12 +463,15 @@ impl Detail {
                 .map(|(index, bytes)| ((start + index).to_string(), cell(&bytes)))
                 .collect::<Vec<_>>()
         } else {
-            let items: Vec<(Vec<u8>, f64)> = redis::cmd("ZRANGE")
-                .arg(&self.key.key)
-                .arg(start)
-                .arg(stop)
-                .arg("WITHSCORES")
-                .query_async(connection)
+            let items: Vec<(Vec<u8>, f64)> = self
+                .query(
+                    connection,
+                    redis::cmd("ZRANGE")
+                        .arg(&self.key.key)
+                        .arg(start)
+                        .arg(stop)
+                        .arg("WITHSCORES"),
+                )
                 .await?;
             items
                 .into_iter()
@@ -213,21 +487,23 @@ impl Detail {
 
     async fn stream_page(
         &self,
-        connection: &mut MultiplexedConnection,
+        connection: &mut RedisConnection,
         start: &Position,
     ) -> Result<Page> {
-        type StreamFields = Vec<(Vec<u8>, Vec<u8>)>;
         let start = match start {
             Position::Stream(id) => id.as_str(),
             _ => "-",
         };
-        let entries: Vec<(String, StreamFields)> = redis::cmd("XRANGE")
-            .arg(&self.key.key)
-            .arg(start)
-            .arg("+")
-            .arg("COUNT")
-            .arg(PAGE_SIZE + 1)
-            .query_async(connection)
+        let entries: Vec<(String, StreamFields)> = self
+            .query(
+                connection,
+                redis::cmd("XRANGE")
+                    .arg(&self.key.key)
+                    .arg(start)
+                    .arg("+")
+                    .arg("COUNT")
+                    .arg(PAGE_SIZE + 1),
+            )
             .await?;
         let next = entries
             .get(PAGE_SIZE)
@@ -235,19 +511,7 @@ impl Detail {
         let rows = entries
             .into_iter()
             .take(PAGE_SIZE)
-            .map(|(id, fields)| {
-                let remaining = fields.len().saturating_sub(8);
-                let mut text = fields
-                    .into_iter()
-                    .take(8)
-                    .map(|(field, value)| format!("{} = {}", cell(&field), cell(&value)))
-                    .collect::<Vec<_>>()
-                    .join("  ·  ");
-                if remaining > 0 {
-                    let _ = write!(text, "  … +{remaining} 字段");
-                }
-                (id, text)
-            })
+            .map(|(id, fields)| (id, stream_fields(fields)))
             .collect();
         Ok(Page {
             content: Content::Rows(rows),
@@ -257,7 +521,7 @@ impl Detail {
 
     async fn scan_page(
         &self,
-        connection: &mut MultiplexedConnection,
+        connection: &mut RedisConnection,
         start: &Position,
         kind: KeyType,
         filter: &str,
@@ -284,7 +548,7 @@ impl Detail {
             if let Some(pattern) = &pattern {
                 command.arg("MATCH").arg(pattern);
             }
-            let (next, items): (u64, Vec<Vec<u8>>) = command.query_async(connection).await?;
+            let (next, items): (u64, Vec<Vec<u8>>) = self.query(connection, &command).await?;
             ensure!(items.len().is_multiple_of(stride), "集合返回的数据格式无效");
             let available = items.len() / stride;
             let remaining = PAGE_SIZE - rows.len();
@@ -327,6 +591,20 @@ impl Detail {
             next: Some(Position::Scan { cursor, skip: 0 }),
         })
     }
+}
+
+pub(crate) fn stream_fields(fields: StreamFields) -> String {
+    let remaining = fields.len().saturating_sub(8);
+    let mut text = fields
+        .into_iter()
+        .take(8)
+        .map(|(field, value)| format!("{} = {}", cell(&field), cell(&value)))
+        .collect::<Vec<_>>()
+        .join("  ·  ");
+    if remaining > 0 {
+        let _ = write!(text, "  … +{remaining} 字段");
+    }
+    text
 }
 
 fn cell(bytes: &[u8]) -> String {

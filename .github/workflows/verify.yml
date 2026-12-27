@@ -1,0 +1,175 @@
+name: Verify clients
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  redis:
+    name: Redis integration on Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - name: Install test tools
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          python -m pip install pexpect==4.9.0
+      - name: Check source and compile the Rust client
+        run: |
+          bash -n bin/redis-tui.sh
+          sh -n bin/redis-cli
+          cargo fmt --manifest-path rust-preview/Cargo.toml --check
+          cargo clippy --locked --manifest-path rust-preview/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path rust-preview/Cargo.toml
+          cargo build --locked --manifest-path rust-preview/Cargo.toml
+      - name: Test Rust against disposable Redis
+        run: |
+          for check in browse cluster_copy cluster_failover diagnostics durability expiration incident key_audit key_connections keyspace mtls profiles report_diff sentinel sentinel_audit ssh stream_diagnostics text_preview tls; do
+            python -B "rust-preview/tests/${check}_smoke.py" rust-preview/target/debug/redis-tui-rust
+          done
+          python -B rust-preview/tests/cluster_failover_smoke.py rust-preview/target/debug/redis-tui-rust --mapped
+          python -B rust-preview/tests/sentinel_smoke.py rust-preview/target/debug/redis-tui-rust --tls
+          python -B rust-preview/tests/tls_smoke.py rust-preview/target/debug/redis-tui-rust --mapped-cluster
+      - name: Test Bash and PowerShell against disposable Redis
+        run: python -B tests/legacy_smoke.py
+
+  macos:
+    name: Verify macOS universal package
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - name: Install build and test tools
+        run: |
+          rustup toolchain install stable --profile minimal --component rust-docs --target aarch64-apple-darwin,x86_64-apple-darwin
+          python -m pip install pexpect==4.9.0
+      - name: Build and verify the local-signature package
+        run: |
+          bash rust-preview/macos/package.sh
+          python -B rust-preview/tests/macos_package.py rust-preview/target/macos/Redis-TUI-*-macOS-universal.zip
+      - name: Store the tested ZIP and checksum
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: redis-tui-macos-universal-test
+          path: |
+            rust-preview/target/macos/Redis-TUI-*-macOS-universal.zip
+            rust-preview/target/macos/Redis-TUI-*-macOS-universal.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  linux-package:
+    name: Verify Linux package (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      LINUX_PLATFORM: linux/${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - name: Build and test the portable archive
+        run: |
+          python -m pip install pexpect==4.9.0
+          docker buildx build --platform "$LINUX_PLATFORM" --file rust-preview/linux/Dockerfile --output type=local,dest=rust-preview/target/linux rust-preview
+          python -B rust-preview/tests/linux_package.py rust-preview/target/linux/Redis-TUI-*-linux-*.tar.gz
+      - name: Store the tested archive and checksum
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: redis-tui-linux-${{ matrix.arch }}-test
+          path: |
+            rust-preview/target/linux/*.tar.gz
+            rust-preview/target/linux/*.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  windows-package:
+    name: Build Windows x64 package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - name: Build and check PE headers and checksum
+        run: |
+          docker buildx build --file rust-preview/windows/Dockerfile --output type=local,dest=rust-preview/target/windows rust-preview
+          python -B rust-preview/tests/windows_package.py rust-preview/target/windows/Redis-TUI-*-windows-x86_64.zip --metadata-only
+      - name: Store the package for the Windows test
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: redis-tui-windows-x86_64-test
+          path: |
+            rust-preview/target/windows/*.zip
+            rust-preview/target/windows/*.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  windows:
+    name: Verify Windows Rust and PowerShell clients
+    needs: windows-package
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: redis-tui-windows-x86_64-test
+          path: rust-preview/target/windows
+      - name: Test the native Rust ZIP in a Windows console and over mutual TLS
+        shell: pwsh
+        run: |
+          python -m pip install pexpect==4.9.0 pywinpty==3.1.2
+          Get-Command openssl -ErrorAction Stop | Out-Null
+          $package = Get-ChildItem rust-preview/target/windows -Filter 'Redis-TUI-*-windows-x86_64.zip'
+          if (@($package).Count -ne 1) { throw 'Expected exactly one Windows Rust ZIP' }
+          python -B rust-preview/tests/windows_package.py $package.FullName
+      - name: Test the extracted Windows ZIP on Windows PowerShell
+        shell: powershell
+        run: |
+          Write-Host "Windows PowerShell $($PSVersionTable.PSVersion)"
+          python -B tests/legacy_smoke.py

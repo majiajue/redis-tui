@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect the locked macOS dependencies' published license and notice files."""
+"""Collect published license and notice files for the locked Rust dependencies."""
 
 import json
 import subprocess
@@ -7,7 +7,6 @@ import sys
 from pathlib import Path
 
 LICENSE_PREFIXES = ("LICENSE", "LICENCE", "COPYING", "COPYRIGHT", "NOTICE", "UNLICENSE")
-TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin")
 
 
 def run(*arguments):
@@ -29,9 +28,11 @@ def license_files(package):
     return sorted(files)
 
 
-def main(manifest, destination):
+def main(manifest, destination, *targets):
+    if not targets:
+        raise SystemExit("Usage: third_party_notices.py MANIFEST DESTINATION TARGET [TARGET ...]")
     dependencies = {}
-    for target in TARGETS:
+    for target in targets:
         metadata = json.loads(run(
             "cargo", "metadata", "--locked", "--format-version", "1",
             "--manifest-path", manifest, "--filter-platform", target,
@@ -43,14 +44,25 @@ def main(manifest, destination):
     target = Path(destination)
     target.mkdir()
     with (target / "Third-Party-Notices.txt").open("w", encoding="utf-8") as output:
-        print("Redis TUI for macOS includes code from the following Rust packages.", file=output)
+        print("Redis TUI includes code from the following Rust packages.", file=output)
         for package in sorted(dependencies.values(), key=lambda p: (p["name"], p["version"])):
             files = license_files(package)
+            notice_source = None
+            if not files and (package["name"], package["version"]) == ("winapi-x86_64-pc-windows-gnu", "0.4.0"):
+                # The import-library crate publishes its license declaration without the texts.
+                for parent in dependencies.values():
+                    if (parent["name"] == "winapi" and parent["repository"] == package["repository"]
+                            and parent["license"] == package["license"]):
+                        files = license_files(parent)
+                        notice_source = f"{parent['name']} {parent['version']}"
+                        break
             if not files:
                 raise SystemExit(f"No license files found for {package['name']} {package['version']}")
             print(f"\n{'=' * 72}\n{package['name']} {package['version']}", file=output)
             if package["license"]:
                 print(package["license"], file=output)
+            if notice_source:
+                print(f"License texts published by the same project in {notice_source}.", file=output)
             for path in files:
                 print(f"\n--- {path.name} ---", file=output)
                 print(path.read_text(encoding="utf-8", errors="replace").rstrip(), file=output)
