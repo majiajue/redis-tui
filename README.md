@@ -8,12 +8,12 @@ Browse keys and diagnose standalone Redis, Redis Cluster, and Redis Sentinel fro
 
 ![Redis TUI key search and big-key ranking, captured from a disposable Redis cluster](docs/preview.png)
 
-## What's new in v1.35.0
+## What's new in v1.35.1
 
 - [Connection pressure](#connection-pressure) · From node status (**h**), press **w** to inspect client counts by name and source, blocked clients, and large output buffers. Use **Tab** to switch views and **r** to compare with the previous reading.
 - [Cross-cluster key copy](#copy-selected-keys-between-clusters) · Preview a list of up to 200 exact keys using two saved Redis Cluster connections. Add `--apply-copy` to copy eligible keys with their remaining TTLs. Existing target keys are skipped and source keys are preserved.
 
-[Download v1.35.0 for macOS, Linux, or Windows](https://github.com/majiajue/redis-tui/releases/tag/v1.35.0).
+[Download v1.35.1 for macOS, Linux, or Windows](https://github.com/majiajue/redis-tui/releases/tag/v1.35.1).
 
 ## Quick start
 
@@ -54,9 +54,9 @@ docker buildx build --file rust-preview/windows/Dockerfile --output type=local,d
 Use `uname -m` to select the `x86_64` or `aarch64` archive. The executable is statically linked and runs directly from the extracted directory. This example verifies the x86-64 archive using `SHA256SUMS` from the same release.
 
 ```bash
-awk '$2 == "Redis-TUI-1.35.0-linux-x86_64.tar.gz"' SHA256SUMS | sha256sum -c
-tar -xzf Redis-TUI-1.35.0-linux-x86_64.tar.gz
-./Redis-TUI-1.35.0-linux-x86_64/redis-tui-rust --connection-form
+awk '$2 == "Redis-TUI-1.35.1-linux-x86_64.tar.gz"' SHA256SUMS | sha256sum -c
+tar -xzf Redis-TUI-1.35.1-linux-x86_64.tar.gz
+./Redis-TUI-1.35.1-linux-x86_64/redis-tui-rust --connection-form
 ```
 
 The Linux and macOS clients use the same controls and options. On Linux, TLS uses the system trust store or the CA supplied by `--ca-cert`.
@@ -69,7 +69,7 @@ docker buildx build --platform linux/amd64 --file rust-preview/linux/Dockerfile 
 
 ## macOS app
 
-[Download the macOS universal ZIP](https://github.com/majiajue/redis-tui/releases/latest). The v1.35.0 ZIP uses a local signature. Gatekeeper can block downloads until they have a Developer ID signature and a notarization ticket. [Apple distribution guidance](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+[Download the macOS universal ZIP](https://github.com/majiajue/redis-tui/releases/latest). The v1.35.1 ZIP uses a local signature. Gatekeeper can block downloads until they have a Developer ID signature and a notarization ticket. [Apple distribution guidance](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
 
 Extract the macOS ZIP and double-click **Redis TUI.app**. The universal app runs on Apple silicon and Intel Macs. It bundles the native client and needs no installer, Rust, Python, `redis-cli`, or Docker to connect to an existing server.
 
@@ -323,7 +323,7 @@ Each Key is capped at a 4 MiB memory estimate and a 4 MiB serialized payload. An
 
 ### Plan a live migration
 
-Cross-cluster copy in v1.35.0 runs while the source serves traffic. It copies each selected key once. Updates, deletions, and TTL changes after that read need a continuous replication stream before applications switch clusters.
+Cross-cluster copy in v1.35.1 runs while the source serves traffic. It copies each selected key once. Updates, deletions, and TTL changes after that read need a continuous replication stream before applications switch clusters.
 
 1. **Preflight.** Provision an isolated target. Check that the migration engine supports the source and target versions, data types, privileges, and topology. Test against disposable clusters and check available memory and network capacity.
 2. **Backfill and catch up.** Use a migration engine that supports full and incremental replication for both clusters, such as a managed migration service or a compatible RedisShake `sync_reader` setup with `PSYNC`. Track progress per source primary, including unprocessed changes, failed writes, and topology changes. If the stream cannot resume after an interruption, rebuild the target from a fresh baseline. [RedisShake sync reader](https://tair-opensource.github.io/RedisShake/en/reader/sync_reader.html)
@@ -450,7 +450,7 @@ Saved profiles can be opened with `bash bin/redis-tui.sh --profile "name"` or `.
 
 1. macOS 解压后双击 [Redis TUI.app](#macos-app)，Windows 双击 [redis-tui-rust.exe](#windows-executable)，Linux 在解压目录运行 [`./redis-tui-rust --connection-form`](#linux-executable)。输入 Redis 地址和凭据，或选择已保存的连接。
 2. 在大 Key 排行按 **f** 设置前缀，按 **b** 浏览 Key，按 **D** 盘点 DB 或分片。浏览时按 **]** 继续扫描，按 **[** 回看最近一批，按 **t** 回到排行。
-3. 在 v1.35.0 按 **h** 打开节点状态，选择节点后按 **w** 查看[连接压力](#connection-pressure)。用 **Tab** 切换排行和详情，用 **r** 刷新并查看变化。
+3. 在 v1.35.1 按 **h** 打开节点状态，选择节点后按 **w** 查看[连接压力](#connection-pressure)。用 **Tab** 切换排行和详情，用 **r** 刷新并查看变化。
 4. [跨集群复制](#copy-selected-keys-between-clusters)使用两个已保存的集群配置和一份精确 Key 清单。先预览，再用 `--apply-copy` 执行。复制保留源数据和剩余 TTL，跳过目标同名 Key。要在业务持续写入时迁移整库，按[在线迁移流程](#plan-a-live-migration)配置增量同步、核对数据并切流。
 
 ### Bash 和 PowerShell

@@ -324,7 +324,10 @@ pub struct Interval {
 
 fn hit_rate(hits: u64, misses: u64) -> Option<f64> {
     let total = u128::from(hits) + u128::from(misses);
-    (total > 0).then(|| 100.0 * hits as f64 / total as f64)
+    if total == 0 {
+        return None;
+    }
+    Some(100.0 * hits as f64 / total as f64)
 }
 
 pub struct Reading {

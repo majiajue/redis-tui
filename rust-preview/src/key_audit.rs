@@ -149,14 +149,15 @@ pub fn read_keys(path: &Path, mode: Mode) -> Result<Vec<AuditTarget>> {
 }
 
 fn decode_hex(value: &[u8]) -> Option<Vec<u8>> {
-    let pairs = value.chunks_exact(2);
-    if !pairs.remainder().is_empty() {
+    let (pairs, remainder) = value.as_chunks::<2>();
+    if !remainder.is_empty() {
         return None;
     }
     pairs
-        .map(|pair| {
-            let high = char::from(pair[0]).to_digit(16)?;
-            let low = char::from(pair[1]).to_digit(16)?;
+        .iter()
+        .map(|&[high, low]| {
+            let high = char::from(high).to_digit(16)?;
+            let low = char::from(low).to_digit(16)?;
             Some(((high << 4) | low) as u8)
         })
         .collect()
