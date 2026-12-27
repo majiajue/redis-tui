@@ -54,7 +54,8 @@ def verify(archive):
             run(
                 "docker", "run", "-d", "--rm", "--name", name, "--network", name,
                 "--network-alias", hostname, "-v", f"{work}:/tls:ro", "--user", "0",
-                "redis:7.4-alpine", "redis-server", "--port", "0", "--tls-port", "6380",
+                # Read the host's private fixture directory without the image entrypoint changing UID.
+                "--entrypoint", "redis-server", "redis:7.4-alpine", "--port", "0", "--tls-port", "6380",
                 "--tls-cert-file", "/tls/server.crt", "--tls-key-file", "/tls/server.key",
                 "--tls-ca-cert-file", "/tls/ca.crt", "--tls-auth-clients", "yes",
                 "--save", "", "--appendonly", "no",
