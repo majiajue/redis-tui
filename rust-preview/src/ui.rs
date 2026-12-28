@@ -315,7 +315,7 @@ fn header(frame: &mut Frame, area: Rect, app: &App) {
         };
         lines.push(Line::raw(format!("自动留证 · 已保存 {} 份{saving}", capture.saved)).cyan());
     }
-    frame.render_widget(Paragraph::new(lines).block(panel("REDIS TUI · 只读")), area);
+    frame.render_widget(Paragraph::new(lines).block(panel("REDIS TUI")), area);
 }
 
 fn linked_export(frame: &mut Frame, area: Rect, form: &LinkedExport) {
@@ -1195,7 +1195,14 @@ fn detail(frame: &mut Frame, area: Rect, view: &DetailView, offset: usize) {
             Span::raw(display_bytes(view.filter.as_bytes())),
         ]));
     }
-    frame.render_widget(Paragraph::new(lines).block(panel("Key 详情")), metadata);
+    frame.render_widget(
+        Paragraph::new(lines).block(panel(if view.stream.pane == StreamPane::Values {
+            "Key 详情 · x 删除"
+        } else {
+            "Key 详情"
+        })),
+        metadata,
+    );
 
     if view.stream.pane != StreamPane::Values {
         stream_inspection(frame, content, &view.stream);

@@ -1,9 +1,9 @@
 [package]
 name = "redis-tui-rust"
-version = "1.35.1"
+version = "1.36.0"
 edition = "2024"
 publish = false
-description = "Redis terminal diagnostics and explicit cross-cluster copy"
+description = "Redis terminal diagnostics, key management, and cross-cluster migration"
 
 [dependencies]
 anyhow = "1"
@@ -21,8 +21,11 @@ rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
 tempfile = "3"
-tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 unicode-segmentation = "1"
 unicode-width = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }

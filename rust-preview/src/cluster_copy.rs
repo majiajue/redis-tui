@@ -13,55 +13,39 @@ use tokio::time::{Instant, timeout, timeout_at};
 use crate::{
     incident::{millis, now_millis, write_report_json},
     profiles::Login,
-    redis_scan::{REQUEST_LIMIT, Topology, connect, key_slot},
+    redis_scan::{Node, REQUEST_LIMIT, Topology, connect, key_slot},
     ssh_transport::RedisConnection,
 };
 
-const MAX_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 4 * 1024 * 1024;
 const RUN_BUDGET: Duration = Duration::from_secs(60);
 const KEY_BUDGET: Duration = Duration::from_secs(8);
 const CONNECTION_LIMIT: usize = 8;
 
-struct Side {
+pub(crate) struct Side {
     topology: Topology,
     sockets: BTreeMap<String, RedisConnection>,
 }
 
 impl Side {
-    fn new(topology: Topology) -> Self {
+    pub(crate) fn new(topology: Topology) -> Self {
         Self {
             topology,
             sockets: BTreeMap::new(),
         }
     }
 
-    async fn socket(&mut self, key: &[u8]) -> Result<&mut RedisConnection, &'static str> {
+    pub(crate) async fn socket(
+        &mut self,
+        key: &[u8],
+    ) -> Result<&mut RedisConnection, &'static str> {
         let node = self.topology.owner(key).map_err(|_| "slot_unavailable")?;
         let label = node.label.clone();
         if !self.sockets.contains_key(&label) {
             if self.sockets.len() == CONNECTION_LIMIT {
                 self.sockets.clear();
             }
-            let expected = self
-                .topology
-                .peers()
-                .iter()
-                .find(|peer| peer.primary && peer.address() == node.label)
-                .and_then(|peer| peer.id())
-                .ok_or("node_identity_unavailable")?;
-            let mut connection = timeout(REQUEST_LIMIT, connect(node))
-                .await
-                .map_err(|_| "connection_timeout")?
-                .map_err(|error| classify(&error, false))?;
-            let actual: String = read_command(
-                redis::cmd("CLUSTER")
-                    .arg("MYID")
-                    .query_async(&mut connection),
-            )
-            .await?;
-            if actual != expected {
-                return Err("node_identity_changed");
-            }
+            let connection = primary_socket(&self.topology, node).await?;
             self.sockets.insert(label.clone(), connection);
         }
         self.sockets.get_mut(&label).ok_or("connection_unavailable")
@@ -72,6 +56,32 @@ impl Side {
             self.sockets.remove(&node.label);
         }
     }
+}
+
+pub(crate) async fn primary_socket(
+    topology: &Topology,
+    node: &Node,
+) -> Result<RedisConnection, &'static str> {
+    let expected = topology
+        .peers()
+        .iter()
+        .find(|peer| peer.primary && peer.address() == node.label)
+        .and_then(|peer| peer.id())
+        .ok_or("node_identity_unavailable")?;
+    let mut connection = timeout(REQUEST_LIMIT, connect(node))
+        .await
+        .map_err(|_| "connection_timeout")?
+        .map_err(|error| classify(&error, false))?;
+    let actual: String = read_command(
+        redis::cmd("CLUSTER")
+            .arg("MYID")
+            .query_async(&mut connection),
+    )
+    .await?;
+    if actual != expected {
+        return Err("node_identity_changed");
+    }
+    Ok(connection)
 }
 
 fn classify(error: &RedisError, writing: bool) -> &'static str {
@@ -93,7 +103,7 @@ async fn read_command<T>(request: impl Future<Output = RedisResult<T>>) -> Resul
         .map_err(|error| classify(&error, false))
 }
 
-fn cluster_ids(topology: &Topology) -> Result<BTreeSet<&str>> {
+pub(crate) fn cluster_ids(topology: &Topology) -> Result<BTreeSet<&str>> {
     ensure!(
         topology.clustered && topology.db() == 0,
         "跨集群复制要求 Redis Cluster DB 0"

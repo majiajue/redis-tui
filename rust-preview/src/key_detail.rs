@@ -14,7 +14,8 @@ use tokio::{
 };
 
 use crate::redis_scan::{
-    LocatedKey, MEMORY_USAGE_SAMPLES, Node, REQUEST_LIMIT, connect, display_bytes, escape_glob,
+    LocatedKey, MEMORY_USAGE_SAMPLES, Node, REQUEST_LIMIT, Topology, connect, display_bytes,
+    escape_glob,
 };
 use crate::sentinel::is_primary;
 use crate::ssh_transport::RedisConnection;
@@ -79,6 +80,54 @@ pub struct Detail {
     pub bytes: Reading<u64>,
     connection: RedisConnection,
     asking: bool,
+}
+
+pub async fn delete(topology: &Topology, detail: &Detail) -> Result<bool> {
+    let key = &detail.key.key;
+    let owner = topology.owner(key)?;
+    ensure!(
+        !detail.asking && owner.label == detail.key.node.label,
+        "Key 路由已变化，请重新打开详情再确认删除"
+    );
+    let mut connection = detail.connection.clone();
+    if topology.clustered {
+        let expected = topology
+            .peers()
+            .iter()
+            .find(|peer| peer.primary && peer.address() == owner.label)
+            .and_then(|peer| peer.id())
+            .context("无法确认槽位主节点身份")?;
+        let actual: String = timeout(
+            REQUEST_LIMIT,
+            redis::cmd("CLUSTER")
+                .arg("MYID")
+                .query_async(&mut connection),
+        )
+        .await??;
+        ensure!(actual == expected, "节点身份已变化，请重新打开 Key");
+    } else {
+        let role: Value = timeout(
+            REQUEST_LIMIT,
+            redis::cmd("ROLE").query_async(&mut connection),
+        )
+        .await??;
+        ensure!(is_primary(&role), "当前 Redis 已不是主节点，请重新连接");
+    }
+    let result = timeout(
+        REQUEST_LIMIT,
+        redis::cmd("UNLINK")
+            .arg(key)
+            .query_async::<u64>(&mut connection),
+    )
+    .await
+    .context("删除结果未知，请重新查看 Key")?;
+    match result {
+        Ok(count) => Ok(count == 1),
+        Err(error) if error.is_io_error() || error.is_timeout() => {
+            Err(error).context("删除结果未知，请重新查看 Key")
+        }
+        Err(error) => Err(error).context("Redis 拒绝删除"),
+    }
 }
 
 #[derive(Clone, Copy)]

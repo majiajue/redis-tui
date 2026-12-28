@@ -6,7 +6,7 @@ ARG TARGETARCH
 WORKDIR /source
 COPY Cargo.toml Cargo.lock third_party_notices.py ./
 COPY src ./src
-COPY windows/package.sh ./windows/package.sh
+COPY windows/package.sh windows/Start-Redis-TUI.cmd ./windows/
 # Cargo compares source mtimes against the cached build time. Refresh them after locking the cache.
 RUN --mount=type=cache,id=redis-tui-windows-registry-${TARGETARCH},target=/usr/local/cargo/registry \
     --mount=type=cache,id=redis-tui-windows-target-${TARGETARCH},target=/source/target,sharing=locked \

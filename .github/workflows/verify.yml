@@ -49,6 +49,10 @@ jobs:
           python -B rust-preview/tests/cluster_failover_smoke.py rust-preview/target/debug/redis-tui-rust --mapped
           python -B rust-preview/tests/sentinel_smoke.py rust-preview/target/debug/redis-tui-rust --tls
           python -B rust-preview/tests/tls_smoke.py rust-preview/target/debug/redis-tui-rust --mapped-cluster
+      - name: Test live migration and Key deletion across two Redis clusters
+        run: |
+          docker pull ghcr.io/tair-opensource/redisshake@sha256:72540833ee37c05c63d45f8ccb6122bc83f067442ea1e934d1793b6dedec4e2e
+          python -B rust-preview/tests/cluster_migration_smoke.py rust-preview/target/debug/redis-tui-rust
       - name: Test Bash and PowerShell against disposable Redis
         run: python -B tests/legacy_smoke.py
 

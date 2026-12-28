@@ -2,6 +2,7 @@ mod auto_capture;
 mod client_pressure;
 mod cluster_copy;
 mod cluster_map;
+mod cluster_migration;
 mod connection_check;
 mod diagnostics;
 mod health_history;
@@ -20,6 +21,8 @@ mod ssh_transport;
 mod stream_diagnostics;
 mod text_preview;
 mod ui;
+#[cfg(windows)]
+mod windows_console;
 
 use std::{
     collections::VecDeque,
@@ -65,8 +68,9 @@ use crate::{
 #[command(
     name = "redis-tui-rust",
     version,
-    about = "Redis terminal diagnostics and explicit cross-cluster copy",
-    group(clap::ArgGroup::new("online_report").args(["report", "inspect_keys", "verify_keys", "check_connection", "copy_keys"]))
+    about = "Redis terminal diagnostics, key management, and cross-cluster migration",
+    group(clap::ArgGroup::new("online_report").args(["report", "inspect_keys", "verify_keys", "check_connection", "copy_keys", "migrate_cluster"])),
+    group(clap::ArgGroup::new("target_operation").args(["copy_keys", "migrate_cluster"]))
 )]
 struct Options {
     /// Redis address. Defaults to redis://127.0.0.1:6379.
@@ -99,12 +103,33 @@ struct Options {
         "sentinel_askpass", "sentinel_password_env", "compare_reports", "replay_report"
     ])]
     copy_keys: Option<PathBuf>,
-    /// Named target Redis Cluster connection for --copy-keys.
-    #[arg(long, requires = "copy_keys")]
+    /// Run a read-only preflight for live migration between Redis clusters.
+    #[arg(long, requires = "target_profile", conflicts_with_all = [
+        "connection_form", "prefix", "top", "samples_per_node", "with_ttl", "sentinel_config",
+        "sentinel_askpass", "sentinel_password_env", "compare_reports", "replay_report"
+    ])]
+    migrate_cluster: bool,
+    /// Start full and incremental sync into an empty target cluster.
+    #[arg(long, requires_all = ["migrate_cluster", "migration_network", "cutover_signal"])]
+    apply_migration: bool,
+    /// Private Docker network that reaches the advertised Redis Cluster endpoints.
+    #[arg(long, requires = "apply_migration")]
+    migration_network: Option<String>,
+    /// Create this file with WRITES FENCED after fencing source application writes.
+    #[arg(long, requires = "apply_migration", value_name = "FILE")]
+    cutover_signal: Option<PathBuf>,
+    /// Maximum time for synchronization and verification, in seconds.
+    #[arg(long, requires = "apply_migration", value_parser = clap::value_parser!(u64).range(10..=86400))]
+    migration_seconds: Option<u64>,
+    /// Named target Redis Cluster connection for copying or live migration.
+    #[arg(long, requires = "target_operation")]
     target_profile: Option<String>,
     /// Read the target Redis password from a named environment variable.
-    #[arg(long, requires = "copy_keys")]
+    #[arg(long, requires = "target_profile")]
     target_password_env: Option<String>,
+    /// Map advertised target Redis Cluster endpoints for this client.
+    #[arg(long, requires = "target_profile", value_name = "FILE")]
+    target_cluster_map: Option<String>,
     /// Write to the target cluster, skipping existing Keys.
     #[arg(long, requires = "copy_keys")]
     apply_copy: bool,
@@ -236,6 +261,7 @@ enum HealthRefresh {
 enum Edit {
     Prefix,
     ExactKey,
+    DeleteKey,
     Database,
     Hash,
     PendingGroup,
@@ -263,6 +289,7 @@ impl Prompt {
         match self.kind {
             Edit::Prefix => "编辑前缀",
             Edit::ExactKey => "输入完整 Key",
+            Edit::DeleteKey => "永久删除整个 Key。输入 DELETE 确认",
             Edit::Database => "切换 DB",
             Edit::Hash => "筛选 Hash 字段",
             Edit::PendingGroup => "输入 Stream 消费组名称",
@@ -517,6 +544,7 @@ enum Job {
         key: Vec<u8>,
         back: Screen,
     },
+    DeleteKey,
     Page(PageMove),
     Stream(StreamAction),
 }
@@ -541,6 +569,7 @@ impl Job {
             Self::Search => "正在查找匹配的 Key…",
             Self::SearchMore => "正在继续扫描 Key…",
             Self::Open { .. } | Self::Page(_) => "正在读取 Key 详情…",
+            Self::DeleteKey => "正在删除当前 Key 并等待 Redis 确认…",
             Self::Stream(_) => "正在读取 Stream 消费状态…",
         }
     }
@@ -599,6 +628,7 @@ enum Completion {
         movement: PageMove,
         page: Page,
     },
+    Deleted(bool),
     Stream(StreamUpdate),
 }
 
@@ -1097,6 +1127,12 @@ impl App {
                     key: text.into_bytes(),
                     back: self.screen,
                 }));
+            }
+            Edit::DeleteKey => {
+                if text == "DELETE" {
+                    return Ok(Some(Job::DeleteKey));
+                }
+                self.info("未删除 Key");
             }
             Edit::Database => {
                 let db = text.trim().parse().context("请输入有效的非负 DB 编号")?;
@@ -1696,6 +1732,9 @@ impl App {
             return Ok(Outcome::Done(action.map(Job::Stream)));
         }
         match key.code {
+            K::Delete | K::Char('x') if self.screen == Screen::Detail => {
+                self.begin_edit(Edit::DeleteKey, String::new());
+            }
             K::F(7)
                 if matches!(
                     self.screen,
@@ -2190,6 +2229,7 @@ impl App {
                 None
             }
             (StreamPane::Values, _) => return None,
+            (_, K::Delete | K::Char('x')) => None,
             (StreamPane::Groups, K::Esc) => {
                 stream.pane = StreamPane::Values;
                 None
@@ -2533,6 +2573,11 @@ impl App {
                 let view = self.detail.as_ref().context("请先打开 Stream Key")?;
                 Completion::Stream(view.stream.read(&view.detail, action).await?)
             }
+            Job::DeleteKey => {
+                let view = self.detail.as_ref().context("请重新打开要删除的 Key")?;
+                let topology = self.topology().context("请先连接 Redis")?;
+                Completion::Deleted(key_detail::delete(topology, &view.detail).await?)
+            }
         })
     }
 
@@ -2829,6 +2874,17 @@ impl App {
                     self.offset = 0;
                 }
             }
+            Completion::Deleted(deleted) => {
+                self.clear_results();
+                self.comparison = None;
+                self.comparison_at = None;
+                self.change_screen(Screen::Ranking);
+                self.info(if deleted {
+                    "已删除 Key"
+                } else {
+                    "Key 已不存在"
+                });
+            }
             Completion::Stream(update) => {
                 if let Some(view) = &mut self.detail {
                     view.stream.update(update);
@@ -2895,11 +2951,21 @@ fn audit_job(path: PathBuf) -> Result<Job> {
 }
 
 fn is_interrupt(key: KeyEvent) -> bool {
-    key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
+    matches!(key.code, KeyCode::Char('c' | 'C')) && key.modifiers.contains(KeyModifiers::CONTROL)
 }
 
+#[cfg(windows)]
+fn main() -> Result<ExitCode> {
+    windows_console::start(client())
+}
+
+#[cfg(not(windows))]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<ExitCode> {
+    client().await
+}
+
+async fn client() -> Result<ExitCode> {
     let mut options = Options::parse();
     if let Some(paths) = &options.compare_reports {
         return report_diff::compare(&paths[0], &paths[1], options.diff_json);
@@ -2920,27 +2986,39 @@ async fn main() -> Result<ExitCode> {
     }
     let report = options.report;
     let check_connection = options.check_connection;
-    let copy = options
-        .copy_keys
+    let target = options
+        .target_profile
         .as_deref()
-        .map(|path| -> Result<_> {
+        .map(|name| -> Result<_> {
             ensure!(
                 options.url.is_some() || options.profile.is_some(),
                 "请显式选择源集群地址或命名连接"
             );
-            let name = options
-                .target_profile
-                .as_deref()
-                .context("请设置 --target-profile")?;
             let mut target = profiles::by_name(name)?.login();
             if let Some(env) = &options.target_password_env {
                 target.password = std::env::var(env).context("无法读取目标连接密码环境变量")?;
             }
+            if let Some(path) = &options.target_cluster_map {
+                target.cluster_map = path.clone();
+            }
+            Ok(target)
+        })
+        .transpose()?;
+    let migration = options.migrate_cluster.then(|| cluster_migration::Options {
+        apply: options.apply_migration,
+        network: options.migration_network.take(),
+        cutover_signal: options.cutover_signal.take(),
+        deadline: Duration::from_secs(options.migration_seconds.unwrap_or(1800)),
+    });
+    let copy = options
+        .copy_keys
+        .as_deref()
+        .map(|path| -> Result<_> {
             let keys = key_audit::read_keys(&incident::local_path(path)?, key_audit::Mode::Copy)?
                 .into_iter()
                 .map(key_audit::AuditTarget::into_key)
                 .collect();
-            Ok((target, keys, options.apply_copy))
+            Ok((keys, options.apply_copy))
         })
         .transpose()?;
     let audit_keys = match (
@@ -2951,7 +3029,8 @@ async fn main() -> Result<ExitCode> {
         (_, Some(path)) => Some(key_audit::read_keys(path, key_audit::Mode::Verify)?),
         (None, None) => None,
     };
-    if !report && !check_connection && audit_keys.is_none() && copy.is_none() {
+    if !report && !check_connection && audit_keys.is_none() && copy.is_none() && migration.is_none()
+    {
         ensure!(
             std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
             "请在交互式终端中运行，或使用 --report、--inspect-keys、--verify-keys 或 --check-connection 输出 JSON"
@@ -2999,7 +3078,7 @@ async fn main() -> Result<ExitCode> {
     if sentinel_askpass && connect_now {
         app.form.login.sentinel_password = rpassword::prompt_password("Sentinel 密码：")?;
     }
-    if report || check_connection || audit_keys.is_some() || copy.is_some() {
+    if report || check_connection || audit_keys.is_some() || copy.is_some() || migration.is_some() {
         ensure!(
             connect_now,
             "{}",
@@ -3010,12 +3089,21 @@ async fn main() -> Result<ExitCode> {
         if let Some(keys) = audit_keys {
             return key_audit::write(&app.form.login, keys, std::io::stdout().lock()).await;
         }
-        if let Some((target, keys, apply)) = copy {
+        if let Some((keys, apply)) = copy {
             return cluster_copy::run(
                 &app.form.login,
-                &target,
+                target.as_ref().context("请设置 --target-profile")?,
                 keys,
                 apply,
+                std::io::stdout().lock(),
+            )
+            .await;
+        }
+        if let Some(migration) = migration {
+            return cluster_migration::run(
+                &app.form.login,
+                target.as_ref().context("请设置 --target-profile")?,
+                migration,
                 std::io::stdout().lock(),
             )
             .await;
@@ -3035,17 +3123,28 @@ async fn main() -> Result<ExitCode> {
         )
         .await;
     }
-    let mut terminal = ratatui::try_init().context("无法初始化终端")?;
-    let (result, bracketed_paste) = match execute!(std::io::stdout(), EnableBracketedPaste) {
-        Ok(()) => (
-            run(&mut terminal, &mut app, connect_now.then_some(Job::Connect)).await,
-            true,
-        ),
-        Err(error) if cfg!(windows) && error.kind() == std::io::ErrorKind::Unsupported => (
-            run(&mut terminal, &mut app, connect_now.then_some(Job::Connect)).await,
-            false,
-        ),
-        Err(error) => (Err(error).context("无法启用终端输入"), false),
+    #[cfg(windows)]
+    let _console = windows_console::ConsoleModes::enter().context("无法设置 Windows 控制台")?;
+    let mut terminal = ratatui::try_init()
+        .inspect_err(|_| {
+            // Initialization can fail after enabling raw input.
+            let _ = ratatui::try_restore();
+        })
+        .context("无法初始化终端")?;
+    let paste = match execute!(std::io::stdout(), EnableBracketedPaste) {
+        Ok(()) => Ok(true),
+        Err(error) if cfg!(windows) && error.kind() == std::io::ErrorKind::Unsupported => Ok(false),
+        Err(error) => Err(error).context("无法启用终端输入"),
+    };
+    let bracketed_paste = matches!(paste, Ok(true));
+    let result = match paste {
+        Ok(_) => {
+            let session = run(&mut terminal, &mut app, connect_now.then_some(Job::Connect));
+            #[cfg(windows)]
+            let session = windows_console::until_closed(session);
+            session.await
+        }
+        Err(error) => Err(error),
     };
     let paste = if bracketed_paste {
         execute!(std::io::stdout(), DisableBracketedPaste)
@@ -3149,7 +3248,7 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, mut job: Option<Job>
                         if app.apply_refreshed_topology(topology) {
                             app.info("Sentinel 主节点已切换");
                             match &mut task {
-                                Job::Page(_) | Job::Stream(_) | Job::Compare => {
+                                Job::Page(_) | Job::Stream(_) | Job::Compare | Job::DeleteKey => {
                                     app.change_screen(Screen::Ranking);
                                     app.info("Sentinel 主节点已切换。请重新采样或打开 Key");
                                     continue;
@@ -3181,6 +3280,14 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, mut job: Option<Job>
             let label = task.label();
             let partial = task.partial();
             let cancel = CancellationToken::new();
+            if matches!(task, Job::DeleteKey) {
+                terminal.draw(|frame| ui::draw(frame, app, Some(label)))?;
+                match app.execute_job(task, cancel).await {
+                    Ok(result) => job = app.complete(result),
+                    Err(error) => app.fail(error),
+                }
+                continue;
+            }
             let result = wait_for(
                 terminal,
                 &mut events,

@@ -20,6 +20,7 @@ export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-C target-feature=+crt-stat
 cargo build --release --locked --target "$target" --manifest-path "$manifest"
 binary="$bundle/redis-tui-rust.exe"
 install -m 755 "$CARGO_TARGET_DIR/$target/release/redis-tui-rust.exe" "$binary"
+awk '{ sub(/\r$/, ""); printf "%s\r\n", $0 }' "$crate_dir/windows/Start-Redis-TUI.cmd" > "$bundle/Start-Redis-TUI.cmd"
 x86_64-w64-mingw32-strip --strip-unneeded "$binary"
 pe_info=$(x86_64-w64-mingw32-objdump -p "$binary")
 printf '%s\n' "$pe_info" | grep -q 'Windows CUI'

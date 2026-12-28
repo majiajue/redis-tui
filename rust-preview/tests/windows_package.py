@@ -32,6 +32,9 @@ def verify_archive(archive):
         )
         program = f"{directory}/redis-tui-rust.exe"
         executable = package.read(program)
+        launcher = package.read(f"{directory}/Start-Redis-TUI.cmd")
+        assert b'"%~dp0redis-tui-rust.exe" --connection-form\r\n' in launcher
+        assert b'if "%rc%"=="0" exit /b 0\r\n' in launcher
         assert executable[:2] == b"MZ"
         pe_offset, = struct.unpack_from("<I", executable, 60)
         assert executable[pe_offset:pe_offset + 4] == b"PE\x00\x00"
@@ -46,12 +49,15 @@ def verify_archive(archive):
     return version, program
 
 
-def exercise_terminal(client, environment, url, report):
+def exercise_terminal(client, environment, url, report, *, early_exit=None):
     from winpty import PtyProcess
     from terminal_fixture import terminal_view
 
     dimensions = (30, 110)
-    child = PtyProcess.spawn([str(client)], cwd=str(client.parent), env=environment, dimensions=dimensions)
+    command = [str(client)]
+    if early_exit == "\x1b":
+        command = [os.environ["COMSPEC"], "/d", "/c", "Start-Redis-TUI.cmd"]
+    child = PtyProcess.spawn(command, cwd=str(client.parent), env=environment, dimensions=dimensions)
     output = queue.Queue()
     transcript = ""
 
@@ -78,10 +84,20 @@ def exercise_terminal(client, environment, url, report):
                 return
         raise AssertionError(f"Missing {phrases} from Windows terminal:\n{terminal_view(transcript, dimensions)}")
 
+    def quit_and_wait(key):
+        child.write(key)
+        deadline = time.monotonic() + 10
+        while child.isalive() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not child.isalive() and child.exitstatus == 0, (command, key, child.exitstatus)
+
     worker = threading.Thread(target=receive, daemon=True)
     worker.start()
     try:
         expect("连接 Redis", "当前未连接 Redis", "127.0.0.1:6379")
+        if early_exit:
+            quit_and_wait(early_exit)
+            return
         child.write("\x15" + url + "\r")
         expect("大 Key 排行", "按 Enter 开始采样")
         child.write("\r")
@@ -125,14 +141,87 @@ def exercise_terminal(client, environment, url, report):
         expect("待确认", "package-workers", "consumer", "1-0")
         child.write("\r")
         expect("消息预览", "status = queued")
-        child.write("q")
-        deadline = time.monotonic() + 10
-        while child.isalive() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert not child.isalive() and child.exitstatus == 0
+        quit_and_wait("q")
     finally:
         child.close(force=True)
         worker.join(timeout=5)
+
+
+def close_private_console(pid):
+    """Run in a detached helper so the test runner keeps its original console."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    kernel.GetConsoleWindow.restype = wintypes.HWND
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    deadline = time.monotonic() + 10
+    while not kernel.AttachConsole(pid):
+        if time.monotonic() >= deadline:
+            raise ctypes.WinError(ctypes.get_last_error())
+        time.sleep(0.05)
+    try:
+        # Only close the new test console after verifying its complete process list.
+        processes = (wintypes.DWORD * 3)()
+        count = kernel.GetConsoleProcessList(processes, len(processes))
+        if count != 2 or set(processes[:count]) != {pid, os.getpid()}:
+            raise RuntimeError("Not a private test console")
+        handle = kernel.CreateFileW("CONIN$", 0x80000000, 3, None, 3, 0, None)
+        mode = wintypes.DWORD()
+        try:
+            while True:
+                if not kernel.GetConsoleMode(handle, ctypes.byref(mode)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                if not mode.value & 0x07:  # raw mode, after the app has started
+                    assert not mode.value & 0x40, "QuickEdit still enabled"
+                    break
+                if time.monotonic() >= deadline:
+                    raise AssertionError(f"TUI did not enter raw mode: {mode.value}")
+                time.sleep(0.05)
+        finally:
+            kernel.CloseHandle(handle)
+        window = kernel.GetConsoleWindow()
+        if not window:
+            raise RuntimeError("No window for CREATE_NEW_CONSOLE")
+    finally:
+        if not kernel.FreeConsole():
+            raise ctypes.WinError(ctypes.get_last_error())
+    if not user.PostMessageW(window, 0x0010, 0, 0):  # WM_CLOSE, like clicking X
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def verify_console_exit(client, environment):
+    result = subprocess.run(
+        [client], stdin=subprocess.DEVNULL, capture_output=True, env=environment, timeout=5,
+    )
+    assert result.returncode == 1 and "交互式终端" in result.stderr.decode("utf-8")
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags = subprocess.STARTF_USESHOWWINDOW
+    startup.wShowWindow = subprocess.SW_HIDE
+    with subprocess.Popen(
+        [client], env=environment, creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=startup,
+    ) as child:
+        try:
+            helper = subprocess.run(
+                [sys.executable, "-B", "-c",
+                 f"from windows_package import close_private_console; close_private_console({child.pid})"],
+                cwd=Path(__file__).resolve().parent, creationflags=subprocess.DETACHED_PROCESS,
+                capture_output=True, timeout=15,
+            )
+            assert helper.returncode == 0, helper.stderr
+            child.wait(timeout=8)
+        finally:
+            if child.poll() is None:
+                child.kill()
+    print("PASS redirected startup rejects, QuickEdit disabled and WM_CLOSE exits the process", flush=True)
 
 
 def verify_mtls(client, environment, root):
@@ -271,7 +360,11 @@ def verify_native(archive, version, program):
         commands = {command for _, command, _ in server.observed[comparisons:]}
         assert b"TYPE" in commands and not commands.intersection({b"TTL", b"MEMORY", b"SCAN", b"GET", b"GETRANGE"})
 
+        verify_console_exit(client, env)
+        exercise_terminal(client, env, url, None, early_exit="\x03")
+        exercise_terminal(client, env, url, None, early_exit="\x1b")
         exercise_terminal(client, env, url, profile / "report.json")
+        print("PASS Windows process exits via Ctrl+C, launcher Esc and connected q", flush=True)
     print("PASS native Windows terminal: launch, ranking, JSON preview, report save and offline comparison", flush=True)
 
 
