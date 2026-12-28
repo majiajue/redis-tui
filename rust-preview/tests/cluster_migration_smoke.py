@@ -66,13 +66,18 @@ exec tail -f /dev/null
         run("docker", "rm", "-f", name)
 
 
-def profile(root, name, mapping):
+def profile(root, name, mapping, user=""):
     _, ip, hosts = mapping
     routes = root / f"{name}.map"
     routes.write_text("".join(f"{ip}:{port} 127.0.0.1:{hosts[port]}\n" for port in PORTS))
-    fields = ["redis-tui-connection-v1", name, "127.0.0.1", hosts[PORTS[0]], "", "0", "", ""]
+    fields = ["redis-tui-connection-v1", name, "127.0.0.1", hosts[PORTS[0]], user, "0", "", ""]
     (root / f"p-{name.encode().hex()}.connection").write_text("\n".join(fields) + "\n")
     return routes
+
+
+def only_clusters_running(network):
+    names = run("docker", "ps", "--filter", f"network={network}", "--format", "{{.Names}}")
+    return set(names.splitlines()) == {f"{network}-src", f"{network}-dst"}
 
 
 def check_migration(binary, root, network, source, target, env):
@@ -133,12 +138,7 @@ def check_migration(binary, root, network, source, target, env):
                         job.kill()
                         job.communicate(timeout=5)
 
-                        def only_clusters_running():
-                            names = run("docker", "ps", "--filter", f"network={network}",
-                                        "--format", "{{.Names}}")
-                            return set(names.splitlines()) == {f"{network}-src", f"{network}-dst"}
-
-                        wait(only_clusters_running, "Writer remained after client termination")
+                        wait(lambda: only_clusters_running(network), "Writer remained after client termination")
                         return
                     assert source("INCR", "incremented") == ("3" if mismatch else "2")
                     assert source("HSET", "hash:payload", "field", "changed") == "0"
@@ -180,6 +180,78 @@ def check_migration(binary, root, network, source, target, env):
     print("PASS terminating the migration client also stops its writer", flush=True)
     print("PASS full and incremental sync between two Redis Clusters, source retained, and divergent target blocks cutover", flush=True)
     return password
+
+
+def migration_screen(child, *phrases):
+    # Full sync and draining can outlast the normal eight-second keyboard timeout.
+    deadline = time.monotonic() + 50
+    while True:
+        try:
+            return read_screen(child, *phrases)
+        except AssertionError:
+            if time.monotonic() >= deadline:
+                raise
+
+
+def check_tui_migration(binary, root, network, mapping, target, env, password):
+    source = mapping[0]
+    routes = profile(root, "source", mapping, user="migrate-reader")
+
+    def paste(value):
+        return f"\x1b[200~{value}\x1b[201~"
+
+    for case in ("cancel", "pass", "mismatch"):
+        for port in PORTS:
+            assert target("FLUSHDB", port=port) == "OK"
+        with spawn(binary, ["--connection-form"], env, dimensions=(25, 80)) as child:
+            read_screen(child, "命名连接", "F10")
+            child.send("\x1b[21~")
+            read_screen(child, "跨集群在线迁移", "源集群", "source")
+            child.send("\r")
+            read_screen(child, "目标集群", "target")
+            child.send("\r")
+            read_screen(child, "Docker")
+            child.send("\t".join([paste(network), paste(password), "", paste(routes),
+                                  paste(root / "target.map")]) + "\r")
+            read_screen(child, "预检通过", "MIGRATE")
+            child.send("NO\r")
+            read_screen(child, "MIGRATE")
+            assert only_clusters_running(network)
+            assert all(target("DBSIZE", port=port) == "0" for port in PORTS)
+            child.send("\x15MIGRATE\r")
+            migration_screen(child, "全量进度", "3/3 主分片完成", "当前状态 等待停写", "增量积压")
+            assert target("GET", "unchanged") == "only-source-before-sync"
+            if case == "cancel":
+                child.send("\x1b")
+                read_screen(child, "STOP")
+                child.send("STOP\r")
+                migration_screen(child, "已停止")
+            else:
+                child.send("v")
+                read_screen(child, "WRITES FENCED")
+                child.send("NO\r")
+                read_screen(child, "WRITES FENCED")
+                assert source("SET", "during-tui", case) == "OK"
+                wait(lambda: target("GET", "during-tui") == case,
+                     "Incorrect fence confirmation stopped incremental sync")
+                if case == "mismatch":
+                    target("SET", "during-tui", "unexpected-target-change")
+                child.send("\x15WRITES FENCED\r")
+                if case == "mismatch":
+                    view = migration_screen(child, "禁止切流", "值差异")
+                    assert "校验通过" not in view and "手动切流" not in view
+                    assert "unexpected-target-change" not in child.received
+                else:
+                    migration_screen(child, "校验通过", "数量一致", "手动切流")
+                    assert target("GET", "during-tui") == case
+                assert source("GET", "during-tui") == case
+            assert only_clusters_running(network)
+            assert password not in child.received and "only-source-before-sync" not in child.received
+            child.send("\x1b")
+            read_screen(child, "命名连接", "F10")
+            stop(child)
+    assert all(password not in file.read_text() for file in root.glob("*.connection"))
+    print("PASS 80x25 TUI profile selection, cancellation, live writes, validation and blocked cutover", flush=True)
 
 
 def check_delete(binary, root, mapping, env, read_only_password):
@@ -263,6 +335,7 @@ def main(binary):
             env = {**os.environ, "TERM": "xterm-256color", "REDIS_TUI_CONFIG_DIR": directory}
             read_only_password = check_migration(binary, root, network, source[0], target[0], env)
             check_delete(binary, root, source, env, read_only_password)
+            check_tui_migration(binary, root, network, source, target[0], env, read_only_password)
             check_standalone_delete(binary, network, env)
     finally:
         run("docker", "network", "rm", network)

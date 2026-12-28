@@ -1,3 +1,5 @@
+mod progress;
+
 use std::{
     collections::BTreeMap,
     io::Write,
@@ -14,8 +16,12 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     process::{Child, ChildStdin, Command},
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep, timeout, timeout_at},
 };
+use tokio_util::task::AbortOnDropHandle;
+
+use progress::Session;
+pub(crate) use progress::{Control, Phase, Progress};
 
 use crate::{
     cluster_copy::{MAX_BYTES, Side, cluster_ids, primary_socket},
@@ -33,6 +39,21 @@ const MAX_STATUS_BYTES: u64 = 512 * 1024;
 const MAX_VERIFY_KEYS: u64 = 100_000;
 const TTL_TOLERANCE_MS: u64 = 1_000;
 const TARGET_QPS_PER_PRIMARY: usize = 2_000;
+
+#[derive(Debug)]
+struct Interrupted;
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("迁移被中断")
+    }
+}
+
+impl std::error::Error for Interrupted {}
+
+pub(crate) fn interrupted(error: &anyhow::Error) -> bool {
+    error.is::<Interrupted>()
+}
 
 pub(crate) struct Options {
     pub apply: bool,
@@ -64,6 +85,7 @@ exit 1
 struct Engine {
     id: String,
     child: Option<Child>,
+    heartbeat: Option<AbortOnDropHandle<Result<()>>>,
     port: u16,
 }
 
@@ -190,7 +212,7 @@ impl Engine {
         plan: &Plan,
         source: &Login,
         target: &Login,
-    ) -> Result<ChildStdin> {
+    ) -> Result<()> {
         let work = tempfile::Builder::new()
             .prefix("redis-tui-live-")
             .tempdir()?;
@@ -264,7 +286,8 @@ impl Engine {
              target_redis_max_qps = {TARGET_QPS_PER_PRIMARY}\nEND\n"
         );
         input.write_all(config.as_bytes()).await?;
-        Ok(input)
+        self.heartbeat = Some(AbortOnDropHandle::new(tokio::spawn(keep_alive(input))));
+        Ok(())
     }
 
     async fn state(&self) -> Result<EngineState> {
@@ -304,6 +327,7 @@ impl Engine {
                 .context("无法确认复制进程已停止，请检查 Docker 容器并禁止切流")?;
             self.id.clear();
         }
+        self.heartbeat.take();
         self.child.take();
         Ok(())
     }
@@ -329,6 +353,13 @@ struct Writer {
     unanswered_bytes: u64,
 }
 
+#[derive(Clone)]
+pub(crate) struct Shard {
+    pub full: bool,
+    pub required: i64,
+    pub forwarded: Option<i64>,
+}
+
 #[derive(Serialize)]
 struct Offset {
     shard: String,
@@ -350,54 +381,6 @@ struct Primary {
 }
 
 type Primaries = BTreeMap<String, Primary>;
-
-impl EngineState {
-    fn report_lag(&self, marks: &Primaries) {
-        let lag = self
-            .reader
-            .iter()
-            .filter_map(|reader| {
-                marks
-                    .get(&reader.address)
-                    .map(|primary| primary.offset.saturating_sub(reader.aof_sent_offset).max(0))
-            })
-            .fold(0, i64::saturating_add);
-        let pending = self
-            .writer
-            .iter()
-            .map(|writer| writer.unanswered_entries)
-            .fold(0, u64::saturating_add);
-        eprintln!("migration_lag_bytes={lag} pending_target_entries={pending}");
-    }
-
-    fn full_sync_complete(&self, marks: &Primaries, writers: usize) -> bool {
-        self.reader.len() == marks.len()
-            && self.writer.len() == writers
-            && marks.keys().all(|address| {
-                self.reader
-                    .iter()
-                    .any(|reader| reader.address == *address && reader.status == "syncing aof")
-            })
-    }
-
-    fn caught_up(&self, marks: &Primaries, writers: usize) -> bool {
-        self.full_sync_complete(marks, writers)
-            && self.consistent
-            && self
-                .writer
-                .iter()
-                .all(|writer| writer.unanswered_entries == 0 && writer.unanswered_bytes == 0)
-            && self.reader.iter().all(|reader| {
-                marks
-                    .get(&reader.address)
-                    .is_some_and(|node| reader.aof_sent_offset >= node.offset)
-            })
-    }
-}
-
-fn progress(phase: &str) {
-    eprintln!("migration_phase={phase}");
-}
 
 async fn query<T: redis::FromRedisValue>(
     command: &redis::Cmd,
@@ -434,6 +417,13 @@ async fn fingerprints(topology: &Topology) -> Result<Primaries> {
             fields.get("role") == Some(&"master"),
             "迁移节点已不是主节点"
         );
+        ensure!(
+            fields
+                .get("redis_version")
+                .and_then(|version| version.split('.').next()?.parse::<u32>().ok())
+                .is_some_and(|major| major >= 7),
+            "在线迁移需 Redis 7 及以上版本以校验绝对过期时间"
+        );
         let process = fields
             .get("run_id")
             .context("主节点缺少运行 ID")?
@@ -447,7 +437,7 @@ async fn fingerprints(topology: &Topology) -> Result<Primaries> {
             .context("主节点缺少复制偏移")?
             .parse::<i64>()?;
         let keys = query(&redis::cmd("DBSIZE"), &mut socket).await?;
-        marks.insert(
+        let previous = marks.insert(
             node.label.clone(),
             Primary {
                 process,
@@ -456,6 +446,7 @@ async fn fingerprints(topology: &Topology) -> Result<Primaries> {
                 keys,
             },
         );
+        ensure!(previous.is_none(), "迁移主节点地址重复，禁止切流");
     }
     Ok(marks)
 }
@@ -500,7 +491,20 @@ impl Plan {
                 "在线迁移首版使用 Docker 私有网络中的 redis:// 集群直连"
             );
         }
-        let (source, target) = tokio::try_join!(source.connect(), target.connect())?;
+        let (source, target) = tokio::try_join!(
+            async {
+                source
+                    .connect()
+                    .await
+                    .context("请检查源集群的地址、映射与 ACL 凭据")
+            },
+            async {
+                target
+                    .connect()
+                    .await
+                    .context("请检查目标集群的地址、映射与 ACL 凭据")
+            },
+        )?;
         ensure!(
             cluster_ids(&source)?.is_disjoint(&cluster_ids(&target)?),
             "源与目标属于同一集群或共享节点"
@@ -615,9 +619,15 @@ async fn key_image(socket: &mut RedisConnection, key: &[u8]) -> Result<(Option<V
     Ok(image)
 }
 
-async fn verify(plan: &Plan, source_at_fence: &Primaries, keys: u64) -> Result<u64> {
+async fn verify(
+    plan: &Plan,
+    source_at_fence: &Primaries,
+    session: &Session<'_>,
+    progress: &mut Progress,
+) -> Result<()> {
+    let keys = progress.source_keys;
     ensure!(keys <= MAX_VERIFY_KEYS, "源库超过首版的 10 万 Key 校验上限");
-    let mut checked = 0u64;
+    let mut next_progress = Instant::now();
     let mut target = Side::new(plan.target.clone());
     for node in &plan.source.nodes {
         ensure!(
@@ -635,15 +645,21 @@ async fn verify(plan: &Plan, source_at_fence: &Primaries, keys: u64) -> Result<u
             )
             .await?;
             for key in batch {
-                checked += 1;
-                ensure!(checked <= 2 * MAX_VERIFY_KEYS, "校验扫描超过上限");
+                ensure!(progress.checked < 2 * MAX_VERIFY_KEYS, "校验扫描超过上限");
                 let expected = key_image(&mut source, &key).await?;
+                ensure!(expected.0.is_some(), "校验时源 Key 已消失，禁止切流");
                 let socket = target.socket(&key).await.map_err(anyhow::Error::msg)?;
                 let actual = key_image(socket, &key).await?;
+                ensure!(expected.0 == actual.0, "源与目标存在值差异，禁止切流");
                 ensure!(
-                    expected.0 == actual.0 && equal_expiry(expected.1, actual.1),
-                    "源与目标存在值或 TTL 差异，禁止切流"
+                    equal_expiry(expected.1, actual.1),
+                    "源与目标存在 TTL 差异，禁止切流"
                 );
+                progress.checked += 1;
+                if Instant::now() >= next_progress {
+                    session.publish(progress);
+                    next_progress = Instant::now() + Duration::from_millis(150);
+                }
             }
             cursor = next;
             if cursor == 0 {
@@ -651,41 +667,90 @@ async fn verify(plan: &Plan, source_at_fence: &Primaries, keys: u64) -> Result<u
             }
         }
     }
-    ensure!(checked >= keys, "校验扫描未覆盖源集群，禁止切流");
-    Ok(checked)
+    ensure!(progress.checked >= keys, "校验扫描未覆盖源集群，禁止切流");
+    Ok(())
 }
 
 fn equal_expiry(source: i64, target: i64) -> bool {
     source == target || source >= 0 && target >= 0 && source.abs_diff(target) <= TTL_TOLERANCE_MS
 }
 
-async fn migrate(engine: &mut Engine, plan: &Plan, signal: &Path) -> Result<Validated> {
+async fn validate(
+    engine: &mut Engine,
+    plan: &Plan,
+    marks: &Primaries,
+    session: &Session<'_>,
+    progress: &mut Progress,
+) -> Result<Validated> {
+    ensure!(session.fenced()?, "切流信号已撤回");
+    // Nothing should write to the target once validation begins.
+    engine.stop().await?;
+    session.transition(progress, Phase::Validating);
+    let (source, target) = plan.marks().await?;
+    progress.compare_counts(&source, &target);
+    session.publish(progress);
+    ensure!(
+        progress.counts_match,
+        "源库和目标库的 Key 数量不同，禁止切流"
+    );
+    verify(plan, marks, session, progress).await?;
+    let (final_source, final_target) = plan.marks().await?;
+    progress.compare_counts(&final_source, &final_target);
+    ensure!(
+        source == final_source
+            && same_history(marks, &final_source)
+            && target == final_target
+            && session.fenced()?,
+        "校验期间状态发生变化，禁止切流"
+    );
+    let offsets = progress
+        .shards
+        .iter()
+        .enumerate()
+        .map(|(i, shard)| {
+            Ok(Offset {
+                shard: format!("source-{:03}", i + 1),
+                required: shard.required,
+                forwarded: shard.forwarded.context("源分片缺少复制偏移，禁止切流")?,
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(Validated {
+        scan_entries: progress.checked,
+        offsets,
+    })
+}
+
+async fn migrate(
+    engine: &mut Engine,
+    plan: &Plan,
+    session: &Session<'_>,
+    progress: &mut Progress,
+) -> Result<Validated> {
     let startup = Instant::now();
-    progress("full_sync");
+    session.transition(progress, Phase::FullSync);
     let mut replication_history = None;
-    let mut reported_live = false;
     let mut fence = None;
     let mut caught_count = 0;
     let mut next_progress = startup;
     loop {
         let (source, target) = plan.marks().await?;
-        if let Some(state) = replication_state(engine, startup).await? {
+        let state = replication_state(engine, startup).await?;
+        session.observe(progress, &source, &target, state.as_ref(), fence.as_ref());
+        if let Some(state) = &state {
             if let Some(history) = &replication_history {
                 ensure!(
                     same_history(history, &source),
                     "源集群复制历史变化，禁止切流"
                 );
-            } else if state.full_sync_complete(&source, target.len()) {
+                session.report_lag(progress, &mut next_progress);
+            } else if progress.full_sync_complete(state) {
                 // The first replica may cause Redis to create a new replication history.
                 replication_history = Some(source);
-                progress("incremental_sync");
+                session.transition(progress, Phase::Incremental);
                 continue;
             }
-            if replication_history.is_some() && Instant::now() >= next_progress {
-                state.report_lag(&source);
-                next_progress = Instant::now() + Duration::from_secs(5);
-            }
-            if fence.is_none() && fenced(signal)? {
+            if fence.is_none() && session.fenced()? {
                 ensure!(
                     replication_history.is_some(),
                     "请等待全量同步结束后再提交切流信号"
@@ -693,63 +758,162 @@ async fn migrate(engine: &mut Engine, plan: &Plan, signal: &Path) -> Result<Vali
                 // Sample only after the application has drained outstanding writes.
                 fence = Some(plan.marks().await?.0);
                 caught_count = 0;
-                progress("draining");
+                session.transition(progress, Phase::Draining);
                 continue;
             }
-            let marks = fence.as_ref().unwrap_or(&source);
-            if state.caught_up(marks, target.len()) {
-                caught_count += 1;
-            } else {
-                caught_count = 0;
-            }
-            if caught_count >= 2
-                && let Some(marks) = &fence
-            {
-                ensure!(fenced(signal)?, "切流信号已撤回");
-                // Stop the writer before comparing. A pending command cannot change
-                // the target after its value was verified.
-                engine.stop().await?;
-                progress("validating");
-                let (source, target) = plan.marks().await?;
-                ensure!(
-                    key_count(&source) == key_count(&target),
-                    "源库和目标库的 Key 数量不同，禁止切流"
-                );
-                let checked = verify(plan, marks, key_count(&source)).await?;
-                let (final_source, final_target) = plan.marks().await?;
-                ensure!(
-                    source == final_source
-                        && same_history(marks, &final_source)
-                        && target == final_target
-                        && fenced(signal)?,
-                    "校验期间状态发生变化，禁止切流"
-                );
-                let offsets = marks
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, (address, mark))| {
-                        state
-                            .reader
-                            .iter()
-                            .find(|reader| reader.address == *address)
-                            .map(|reader| Offset {
-                                shard: format!("source-{:03}", i + 1),
-                                required: mark.offset,
-                                forwarded: reader.aof_sent_offset,
-                            })
-                    })
-                    .collect();
-                return Ok(Validated {
-                    scan_entries: checked,
-                    offsets,
-                });
-            }
-            if caught_count >= 2 && !reported_live {
-                progress("awaiting_write_fence");
-                reported_live = true;
+        }
+        // Missing status breaks the sequence of consecutive samples, too.
+        if state
+            .as_ref()
+            .is_some_and(|state| progress.caught_up(state))
+        {
+            caught_count += 1;
+        } else {
+            caught_count = 0;
+            if progress.phase == Phase::AwaitingFence {
+                session.transition(progress, Phase::Incremental);
             }
         }
+        if caught_count >= 2 {
+            if let Some(marks) = &fence {
+                return validate(engine, plan, marks, session, progress).await;
+            }
+            session.transition(progress, Phase::AwaitingFence);
+        }
         sleep(POLL).await;
+    }
+}
+
+pub(crate) fn check_network(network: &str) -> Result<()> {
+    ensure!(
+        !matches!(network, "host" | "none" | "default" | "bridge")
+            && network
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && network
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
+        "请输入可访问两端的自定义 Docker 网络名"
+    );
+    Ok(())
+}
+
+impl Plan {
+    async fn apply(
+        &self,
+        source: &Login,
+        target: &Login,
+        network: &str,
+        deadline: Instant,
+        session: &Session<'_>,
+    ) -> Result<Validated> {
+        let mut engine = Engine::default();
+        let mut progress = Progress {
+            source_keys: key_count(&self.source_start),
+            target_keys: key_count(&self.target_start),
+            ..Progress::default()
+        };
+        session.publish(&progress);
+        let sync = async {
+            timeout(
+                Duration::from_secs(45),
+                engine.start(network, self, source, target),
+            )
+            .await
+            .context("迁移容器启动或节点校验超时")??;
+            migrate(&mut engine, self, session, &mut progress).await
+        };
+        let result = tokio::select! {
+            biased;
+            () = session.interrupted() => Err(Interrupted.into()),
+            result = timeout_at(deadline, sync) =>
+                result.context("迁移超出等待时限").and_then(|result| result),
+        };
+        // Keep the writer's input pipe alive until Docker acknowledges removal.
+        // Cancellation and timeout must release the same resources as success.
+        let result = engine.stop().await.and(result);
+        if result.is_ok() {
+            session.transition(&mut progress, Phase::Validated);
+        } else {
+            session.publish(&progress);
+        }
+        result
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Preview {
+    pub source_primaries: usize,
+    pub target_primaries: usize,
+    pub source_keys: u64,
+    pub target_keys: u64,
+    // Keep identifiers, never the original Login or its credentials.
+    source_ids: Vec<String>,
+    target_ids: Vec<String>,
+}
+
+fn identities(topology: &Topology) -> Result<Vec<String>> {
+    Ok(cluster_ids(topology)?
+        .into_iter()
+        .map(str::to_owned)
+        .collect())
+}
+
+pub(crate) async fn preflight(source: &Login, target: &Login) -> Result<Preview> {
+    let plan = Plan::preflight(source, target).await?;
+    Ok(Preview {
+        source_primaries: plan.source.nodes.len(),
+        target_primaries: plan.target.nodes.len(),
+        source_keys: key_count(&plan.source_start),
+        target_keys: key_count(&plan.target_start),
+        source_ids: identities(&plan.source)?,
+        target_ids: identities(&plan.target)?,
+    })
+}
+
+impl Preview {
+    #[cfg(test)]
+    pub(crate) fn sample(
+        source_primaries: usize,
+        target_primaries: usize,
+        source_keys: u64,
+    ) -> Self {
+        Self {
+            source_primaries,
+            target_primaries,
+            source_keys,
+            target_keys: 0,
+            source_ids: Vec::new(),
+            target_ids: Vec::new(),
+        }
+    }
+
+    pub async fn start(
+        &self,
+        source: &Login,
+        target: &Login,
+        network: &str,
+        deadline: Duration,
+        control: Control,
+    ) -> Result<()> {
+        check_network(network)?;
+        let deadline = Instant::now() + deadline;
+        let session = Session::Tui(control);
+        let plan = tokio::select! {
+            biased;
+            () = session.interrupted() => return Err(Interrupted.into()),
+            result = timeout_at(deadline, Plan::preflight(source, target)) =>
+                result.context("迁移超出等待时限")??,
+        };
+        ensure!(
+            identities(&plan.source)? == self.source_ids
+                && identities(&plan.target)? == self.target_ids,
+            "预检后源或目标集群身份已改变，请重新预检"
+        );
+        plan.apply(source, target, network, deadline, &session)
+            .await?;
+        Ok(())
     }
 }
 
@@ -779,10 +943,7 @@ pub(crate) async fn run(
         .network
         .as_deref()
         .context("请指定迁移容器的私有 Docker 网络")?;
-    ensure!(
-        !matches!(network, "host" | "none" | "default" | "bridge"),
-        "请选择用户创建的私有 Docker 网络"
-    );
+    check_network(network)?;
     let signal = options
         .cutover_signal
         .as_deref()
@@ -792,24 +953,15 @@ pub(crate) async fn run(
         Ok(_) => anyhow::bail!("切流信号文件必须在迁移启动后创建"),
         Err(error) => return Err(error).context("无法检查切流信号路径"),
     }
-    let mut engine = Engine::default();
-    let sync = async {
-        let input = timeout(
-            Duration::from_secs(45),
-            engine.start(network, &plan, source, target),
+    let result = plan
+        .apply(
+            source,
+            target,
+            network,
+            Instant::now() + options.deadline,
+            &Session::Cli(signal),
         )
-        .await
-        .context("迁移容器启动或节点校验超时")??;
-        let _heartbeat = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(keep_alive(input)));
-        migrate(&mut engine, &plan, signal).await
-    };
-    let result = tokio::select! {
-        result = timeout(options.deadline, sync) => {
-            result.context("迁移超出等待时限").and_then(|result| result)
-        }
-        _ = tokio::signal::ctrl_c() => Err(anyhow::anyhow!("迁移被中断")),
-    };
-    let result = engine.stop().await.and(result);
+        .await;
     match result {
         Ok(verified) => {
             report["status"] = json!("validated");
@@ -831,6 +983,42 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_control_cannot_start_an_engine_or_mask_a_cleanup_failure() {
+        let (control, _receiver) = Control::new();
+        control.cancel();
+        let endpoint = Login::default();
+        let result = Preview::sample(3, 3, 0)
+            .start(
+                &endpoint,
+                &endpoint,
+                "private-test",
+                Duration::from_secs(5),
+                control,
+            )
+            .await
+            .unwrap_err();
+        assert!(interrupted(&result));
+        assert!(!interrupted(&anyhow::anyhow!("迁移被中断")));
+    }
+
+    #[test]
+    fn requires_private_network_name() {
+        assert!(check_network("redis-tui.live_1").is_ok());
+        for name in [
+            "",
+            "host",
+            "bridge",
+            "default",
+            "none",
+            "--help",
+            "container:name",
+            "a,b",
+        ] {
+            assert!(check_network(name).is_err());
+        }
+    }
 
     #[test]
     fn expiry_comparison_preserves_persistent_and_missing_states() {

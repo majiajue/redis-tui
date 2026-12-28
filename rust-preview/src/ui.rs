@@ -5,7 +5,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap},
+    widgets::{Block, Cell, Padding, Paragraph, Row, Table, Wrap},
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -27,10 +27,15 @@ use crate::{
     text_preview::TextPreview,
 };
 
-fn screen_areas(area: Rect) -> [Rect; 3] {
-    let footer_height = if area.width < 70 { 7 } else { 5 };
+fn screen_areas(area: Rect, screen: Screen) -> [Rect; 3] {
+    let header_height = match screen {
+        Screen::Login | Screen::Profiles | Screen::ConnectionCheck => 2,
+        Screen::KeyAudit | Screen::KeyAuditDetail | Screen::KeyAuditPeer => 5,
+        _ => 4,
+    };
+    let footer_height = if area.width < 70 { 5 } else { 3 };
     Layout::vertical([
-        Constraint::Length(6),
+        Constraint::Length(header_height),
         Constraint::Min(3),
         Constraint::Length(footer_height),
     ])
@@ -42,23 +47,23 @@ fn detail_areas(area: Rect) -> [Rect; 2] {
 }
 
 pub fn detail_preview_area(area: Rect) -> Rect {
-    panel("").inner(detail_areas(screen_areas(area)[1])[1])
+    panel("").inner(detail_areas(screen_areas(area, Screen::Detail)[1])[1])
 }
 
 pub fn report_comparison_area(area: Rect) -> Rect {
-    panel("").inner(screen_areas(area)[1])
+    panel("").inner(screen_areas(area, Screen::ReportComparison)[1])
 }
 
 pub fn draw(frame: &mut Frame, app: &App, busy: Option<&str>) {
-    let [summary, body, footer] = screen_areas(frame.area());
-    header(frame, summary, app);
+    let [summary, body, footer] = screen_areas(frame.area(), app.screen);
+    header(frame, summary, app, busy.is_none());
     if let Some(form) = &app.linked_export {
         linked_export(frame, body, form);
         controls(frame, footer, app, busy);
         return;
     }
     match app.screen {
-        Screen::Login => login(frame, body, &app.form, "连接 Redis"),
+        Screen::Login => login(frame, body, &app.form, false),
         Screen::ConnectionCheck => connection_check(frame, body, app),
         Screen::Profiles => profiles(frame, body, app),
         Screen::Ranking => ranking(frame, body, app),
@@ -80,7 +85,7 @@ pub fn draw(frame: &mut Frame, app: &App, busy: Option<&str>) {
         }
         Screen::KeyAuditPeer => {
             if let Some(peer) = &app.audit_connection {
-                login(frame, body, &peer.form, "对照 Redis");
+                login(frame, body, &peer.form, true);
             }
         }
         Screen::ReportComparison => {
@@ -109,13 +114,14 @@ pub fn draw(frame: &mut Frame, app: &App, busy: Option<&str>) {
 }
 
 fn panel(title: &str) -> Block<'_> {
+    // Keep the same inner rectangle as a framed panel without depending on
+    // box-drawing glyphs, which vary in width in classic Windows consoles.
     Block::default()
-        .title(Line::from(format!(" {title} ")).cyan().bold())
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray))
+        .title(Line::from(format!(" {title} ")).light_cyan().bold())
+        .padding(Padding::new(1, 1, 0, 1))
 }
 
-fn header(frame: &mut Frame, area: Rect, app: &App) {
+fn header(frame: &mut Frame, area: Rect, app: &App, idle: bool) {
     let mut lines = Vec::new();
     if let Some(view) = &app.report_comparison {
         lines.push(Line::from(vec![
@@ -219,9 +225,9 @@ fn header(frame: &mut Frame, area: Rect, app: &App) {
             None => format!("全部 {} 个主节点", topology.nodes.len()),
         };
         let mut connection_line = vec![
-            format!("{mode}  ").green().bold(),
+            format!("{mode}  ").white().bold(),
+            format!("DB {}   ", topology.db()).light_cyan(),
             Span::raw(selected),
-            format!("  ·  DB {}", topology.db()).cyan(),
         ];
         if let Some(profile) = &connection.profile {
             connection_line.push(Span::raw(format!(
@@ -305,7 +311,7 @@ fn header(frame: &mut Frame, area: Rect, app: &App) {
             _ => {}
         }
     } else {
-        lines.push(Line::from("当前未连接 Redis").yellow());
+        lines.push(Line::from("当前未连接 Redis"));
     }
     if let Some(capture) = &app.auto_capture {
         let saving = if capture.writing() {
@@ -315,7 +321,34 @@ fn header(frame: &mut Frame, area: Rect, app: &App) {
         };
         lines.push(Line::raw(format!("自动留证 · 已保存 {} 份{saving}", capture.saved)).cyan());
     }
-    frame.render_widget(Paragraph::new(lines).block(panel("REDIS TUI")), area);
+    let migration = idle && crate::migration_tui::available(app);
+    let [bar, summary] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    let action = if migration { " F10 迁移 " } else { "" };
+    title_bar(frame, bar, lines.remove(0), action);
+    frame.render_widget(
+        Paragraph::new(lines).block(Block::default().padding(Padding::horizontal(1))),
+        summary,
+    );
+}
+
+pub(super) fn title_bar(frame: &mut Frame, bar: Rect, title: Line<'_>, action: &str) {
+    let brand = " REDIS TUI ";
+    // Reserve the action before laying out long addresses and profile names.
+    let [name, status, shortcut] = Layout::horizontal([
+        Constraint::Length(brand.width() as u16),
+        Constraint::Min(0),
+        Constraint::Length(action.width() as u16),
+    ])
+    .areas(bar);
+    frame.render_widget(Paragraph::new(brand).black().on_cyan().bold(), name);
+    frame.render_widget(
+        Paragraph::new(title)
+            .block(Block::default().padding(Padding::horizontal(2)))
+            .white()
+            .on_blue(),
+        status,
+    );
+    frame.render_widget(Paragraph::new(action).black().on_cyan().bold(), shortcut);
 }
 
 fn linked_export(frame: &mut Frame, area: Rect, form: &LinkedExport) {
@@ -325,12 +358,14 @@ fn linked_export(frame: &mut Frame, area: Rect, form: &LinkedExport) {
         .enumerate()
         .map(|(index, (label, value))| {
             let selected = form.field == index;
-            let marker = if selected { " › " } else { "   " };
+            let marker = if selected { " > " } else { "   " };
             let label = format!("{marker}{label}  ");
-            let width = usize::from(area.width).saturating_sub(2 + label.width() + "▏".width());
+            let width = usize::from(area.width).saturating_sub(3 + label.width());
             let value = prompt_tail(display_bytes(value.as_bytes()), width);
             if selected {
-                Line::from(vec![label.cyan().bold(), value.yellow(), "▏".yellow()])
+                Line::from(vec![label.bold(), Span::raw(value), "_".yellow()])
+                    .white()
+                    .on_blue()
             } else {
                 Line::from(vec![label.gray(), Span::raw(value)])
             }
@@ -351,11 +386,16 @@ fn linked_export(frame: &mut Frame, area: Rect, form: &LinkedExport) {
     );
 }
 
-fn login(frame: &mut Frame, area: Rect, form: &ConnectForm, caption: &str) {
+fn login(frame: &mut Frame, area: Rect, form: &ConnectForm, audit_peer: bool) {
+    let caption = if audit_peer {
+        "对照 Redis"
+    } else {
+        "连接 Redis"
+    };
     let masked = if form.login.password.is_empty() {
         "留空可连接无密码实例"
     } else {
-        "••••••••"
+        "********"
     };
     let ca = if form.login.ca.is_empty() {
         "TLS 使用系统信任"
@@ -365,7 +405,7 @@ fn login(frame: &mut Frame, area: Rect, form: &ConnectForm, caption: &str) {
     let sentinel_password = if form.login.sentinel_password.is_empty() {
         ""
     } else {
-        "••••••••"
+        "********"
     };
     let fields = [
         ("地址", display_url(&form.login.url)),
@@ -399,38 +439,102 @@ fn login(frame: &mut Frame, area: Rect, form: &ConnectForm, caption: &str) {
             display_bytes(form.login.client_key.as_bytes()),
         ),
     ];
-    let mut rows: Vec<_> = fields
-        .into_iter()
-        .enumerate()
-        .map(|(index, (label, value))| {
-            if index == form.field {
-                Line::from(vec![
-                    format!(" › {label}  ").cyan().bold(),
-                    value.yellow(),
-                    "▏".yellow(),
-                ])
+    let split = area.width >= 104 && area.height >= 16;
+    let [form_area, guide] = Layout::horizontal([
+        Constraint::Min(0),
+        Constraint::Length(if split { 36 } else { 0 }),
+    ])
+    .areas(area);
+    let columns = fields
+        .iter()
+        .map(|(label, _)| label.width())
+        .max()
+        .unwrap_or(0);
+    let value_width = usize::from(form_area.width).saturating_sub(columns + 7);
+    let visible = usize::from(form_area.height.saturating_sub(2));
+    let grouped = visible >= fields.len() + 4;
+    let mut rows = Vec::new();
+    let mut focus = 0;
+    for (index, (label, value)) in fields.into_iter().enumerate() {
+        if grouped && matches!(index, 3 | 8) {
+            rows.push(Line::default());
+            let section = if index == 3 {
+                "集群与安全选项"
             } else {
-                Line::from(vec![format!("   {label}  ").gray(), Span::raw(value)])
-            }
-        })
-        .collect();
+                "SSH 与客户端证书"
+            };
+            rows.push(Line::from(section).light_cyan().bold());
+        }
+        let active = index == form.field;
+        let marker = if active { "> " } else { "  " };
+        let padding = " ".repeat(columns - label.width() + 2);
+        let label = format!("{marker}{label}{padding}");
+        let value = prompt_tail(value, value_width);
+        rows.push(if active {
+            focus = rows.len();
+            Line::from(vec![label.bold(), Span::raw(value), "_".yellow().bold()])
+                .white()
+                .on_blue()
+        } else {
+            Line::from(vec![label.gray(), Span::raw(value)])
+        });
+    }
     let title = form.profile.as_ref().map_or_else(
         || caption.to_owned(),
-        |name| format!("{caption}  ·  {}", display_bytes(name.as_bytes())),
+        |name| format!("{caption}   {}", display_bytes(name.as_bytes())),
     );
-    let hint = if form.login.sentinel_config.is_empty() {
-        "   redis://主机:端口/DB  ·  TLS 使用 rediss://"
-    } else {
-        "   Sentinel 提供主节点地址  ·  Redis 地址决定 TLS 和 DB"
+    let hint = match form.field {
+        0 => "redis://主机:端口/DB   TLS 使用 rediss://",
+        1 => "默认用户可留空，密码在下方单独输入。",
+        2 => "密码仅用于当前连接，不写入命名连接。",
+        3 => "使用自签名证书时，填入 CA 证书文件路径。",
+        4 => "证书中的主机名与连接地址不同，可单独指定。",
+        5 => "将集群公布的节点地址映射到本机可访问的地址。",
+        6 => "Sentinel 提供主节点地址，Redis 地址决定 TLS 和 DB。",
+        7 => "只用于登录 Sentinel，与 Redis 密码分开。",
+        8 => "填入 SSH 配置中的主机别名。",
+        9 => "可选，指定 OpenSSH 配置文件路径。",
+        _ => "双向 TLS 需要同时填入客户端证书和配套的私钥路径。",
     };
-    rows.push(Line::raw(hint).dark_gray());
-    let visible = usize::from(area.height.saturating_sub(2));
-    let offset = form.field.saturating_sub(visible.saturating_sub(1));
+    if split {
+        let mut tips = vec![Line::from("当前字段").light_cyan().bold()];
+        if form.field == 0 {
+            tips.extend([
+                Line::raw("redis://主机:端口/DB"),
+                Line::raw("TLS 使用 rediss://"),
+            ]);
+        } else {
+            tips.push(Line::raw(hint));
+        }
+        if !audit_peer {
+            tips.extend([
+                Line::default(),
+                Line::from("连接前").light_cyan().bold(),
+                Line::raw("F4 测试连接和节点路由"),
+                Line::default(),
+                Line::from("连接后").light_cyan().bold(),
+                Line::raw("S 保存命名连接"),
+                Line::raw("b 浏览 Key    h 节点状态"),
+            ]);
+        }
+        frame.render_widget(
+            Paragraph::new(tips)
+                .wrap(Wrap { trim: true })
+                .block(Block::default().padding(Padding::horizontal(2))),
+            guide,
+        );
+    } else if visible > rows.len() {
+        if visible > rows.len() + 1 {
+            rows.push(Line::default());
+        }
+        rows.push(Line::from(hint).gray());
+    }
+    let offset = focus.saturating_sub(visible.saturating_sub(1));
     frame.render_widget(
         Paragraph::new(rows)
             .scroll((offset as u16, 0))
             .block(panel(&title)),
-        area,
+        form_area,
     );
 }
 
@@ -547,14 +651,14 @@ fn display_url(address: &str) -> String {
         && let Some((auth, host)) = rest.rsplit_once('@')
         && let Some((user, _)) = auth.split_once(':')
     {
-        return display_bytes(format!("{scheme}://{user}:••••••••@{host}").as_bytes());
+        return display_bytes(format!("{scheme}://{user}:********@{host}").as_bytes());
     }
     display_bytes(address.as_bytes())
 }
 
 fn profiles(frame: &mut Frame, area: Rect, app: &App) {
     let title = if app.profile_filter.is_empty() {
-        "命名连接".into()
+        format!("命名连接   共 {} 个", app.profiles.len())
     } else {
         format!(
             "命名连接 · 查找 {}",
@@ -577,26 +681,66 @@ fn profiles(frame: &mut Frame, area: Rect, app: &App) {
         .iter()
         .enumerate()
         .skip(start)
+        .take(visible)
         .map(|(index, profile)| {
+            let selected = index == app.profile_index;
             let row = Row::new(vec![
+                if selected {
+                    ">".to_owned()
+                } else {
+                    String::new()
+                },
                 display_bytes(profile.name.as_bytes()),
-                display_bytes(profile.url.as_bytes()),
+                display_url(&profile.url),
             ]);
-            selected_row(row, index == app.profile_index)
+            selected_row(row, selected)
         });
     render_table(
         frame,
         area,
         &title,
-        ["名称", "地址"],
-        [Constraint::Percentage(35), Constraint::Min(8)],
+        ["", "名称", "地址"],
+        [
+            Constraint::Length(1),
+            Constraint::Percentage(32),
+            Constraint::Min(8),
+        ],
         rows,
     );
 }
 
 fn ranking(frame: &mut Frame, area: Rect, app: &App) {
     let Some(report) = &app.report else {
-        message(frame, area, "大 Key 排行", "按 Enter 开始采样");
+        let [title, _, actions] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Max(2),
+            Constraint::Min(5),
+        ])
+        .areas(area);
+        frame.render_widget(panel("大 Key 排行"), title);
+        let lines = vec![
+            Line::from(vec![
+                "  按 ".into(),
+                "Enter".light_cyan().bold(),
+                " 开始采样".into(),
+            ])
+            .white()
+            .on_blue(),
+            Line::default(),
+            Line::from(vec![
+                "  f   ".light_cyan().bold(),
+                "按前缀缩小采样范围".into(),
+            ]),
+            Line::from(vec!["  b   ".light_cyan().bold(), "分页浏览 Key".into()]),
+            Line::from(vec![
+                "  h   ".light_cyan().bold(),
+                "查看节点内存、连接与复制状态".into(),
+            ]),
+        ];
+        frame.render_widget(
+            Paragraph::new(lines).block(Block::default().padding(Padding::horizontal(1))),
+            actions,
+        );
         return;
     };
     if report.ranking.is_empty() {
@@ -608,11 +752,12 @@ fn ranking(frame: &mut Frame, area: Rect, app: &App) {
         );
         return;
     }
-    let title = if app.offset == 0 {
-        "大 Key 排行".into()
-    } else {
-        format!("大 Key 排行  ·  从第 {} 行显示", app.offset + 1)
-    };
+    let sampled: usize = report.scope.iter().map(|node| node.sampled).sum();
+    let measured: usize = report.scope.iter().map(|node| node.measured).sum();
+    let mut title = format!("大 Key 排行   已测量 {measured} / 已采样 {sampled}");
+    if app.offset > 0 {
+        title.push_str(&format!("   从第 {} 行显示", app.offset + 1));
+    }
     rank_table(frame, area, app, report, &title, &report.ranking);
 }
 
@@ -632,37 +777,68 @@ fn rank_table(
     };
     let wide = report.expiration_sampled && area.width >= 78;
     let compact_ttl = selectable && !wide;
-    let rows = entries.iter().enumerate().skip(start).map(|(index, key)| {
-        let memory = Cell::from(memory_label(key.bytes)).yellow();
-        let name = Cell::from(display_bytes(&key.key));
-        let ttl = Cell::from(ttl_label(key.expiration));
-        let row = if compact_ttl {
-            Row::new(vec![name, memory, ttl])
-        } else {
-            let mut cells = vec![
-                Cell::from((index + 1).to_string()).dark_gray(),
-                memory,
-                name,
-                Cell::from(display_bytes(report.scope[key.node].node.as_bytes())).gray(),
-            ];
-            if wide {
-                cells.push(ttl);
-            }
-            Row::new(cells)
-        };
-        selected_row(row, selectable && index == app.offset)
-    });
+    let bars = area.width >= 100 && !selectable;
+    let largest = entries.first().map_or(0, |entry| entry.bytes);
+    let rows = entries
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(area.height as usize)
+        .map(|(index, key)| {
+            let memory = if bars {
+                let filled = if largest > 0 {
+                    (u128::from(key.bytes) * 8 / u128::from(largest)).min(8) as usize
+                } else {
+                    0
+                };
+                Cell::from(Line::from(vec![
+                    format!("{:>10}  ", memory_label(key.bytes)).yellow(),
+                    "=".repeat(filled).light_cyan(),
+                    "-".repeat(8 - filled).dark_gray(),
+                ]))
+            } else {
+                Cell::from(memory_label(key.bytes)).yellow()
+            };
+            let name = Cell::from(display_bytes(&key.key));
+            let ttl = Cell::from(ttl_label(key.expiration));
+            let row = if compact_ttl {
+                Row::new(vec![name, memory, ttl])
+            } else {
+                let mut cells = vec![
+                    Cell::from((index + 1).to_string()).gray(),
+                    memory,
+                    name,
+                    Cell::from(display_bytes(report.scope[key.node].node.as_bytes())).gray(),
+                ];
+                if wide {
+                    cells.push(ttl);
+                }
+                Row::new(cells)
+            };
+            selected_row(row, selectable && index == app.offset)
+        });
     let index = Constraint::Length(3);
-    let memory = Constraint::Length(11);
+    let memory = Constraint::Length(if bars { 20 } else { 11 });
+    let memory_title = if bars {
+        "内存    相对最大值"
+    } else {
+        "内存"
+    };
     let key = Constraint::Min(8);
-    let node = Constraint::Length(endpoint_width(area));
+    let longest = report
+        .scope
+        .iter()
+        .map(|s| s.node.width())
+        .max()
+        .unwrap_or(0);
+    let node = Constraint::Length(longest.clamp(15, usize::from(endpoint_width(area))) as u16);
     let ttl = Constraint::Length(12);
     if wide {
         render_table(
             frame,
             area,
             title,
-            ["#", "内存", "Key", "节点", "采样 TTL"],
+            ["#", memory_title, "Key", "节点", "采样 TTL"],
             [index, memory, key, node, ttl],
             rows,
         );
@@ -680,7 +856,7 @@ fn rank_table(
             frame,
             area,
             title,
-            ["#", "内存", "Key", "节点"],
+            ["#", memory_title, "Key", "节点"],
             [index, memory, key, node],
             rows,
         );
@@ -2647,8 +2823,33 @@ fn percent(value: Option<f64>) -> String {
     value.map_or_else(|| "—".into(), |value| format!("{value:.1}%"))
 }
 
+fn shortcuts(text: &str) -> Line<'_> {
+    let mut spans = Vec::new();
+    for command in text.split("  ·  ") {
+        if !spans.is_empty() {
+            spans.push(Span::raw("   "));
+        }
+        let (key, action) = if let Some(action) = command.strip_prefix("↑ ↓ ") {
+            ("上下", action)
+        } else if let Some(action) = command.strip_prefix("← → ") {
+            ("左右", action)
+        } else if let Some((key, action)) = command.split_once(' ') {
+            (key, action)
+        } else {
+            spans.push(Span::raw(command));
+            continue;
+        };
+        spans.push(key.light_cyan().bold());
+        spans.push(" ".into());
+        spans.push(action.gray());
+    }
+    Line::from(spans)
+}
+
 fn controls(frame: &mut Frame, area: Rect, app: &App, busy: Option<&str>) {
-    let lines = if let Some(label) = busy {
+    let lines = if busy == Some(crate::Job::DeleteKey.label()) {
+        vec![Line::from(crate::Job::DeleteKey.label()).yellow().bold()]
+    } else if let Some(label) = busy {
         let help = if matches!(
             app.screen,
             Screen::Ranking
@@ -2662,11 +2863,11 @@ fn controls(frame: &mut Frame, area: Rect, app: &App, busy: Option<&str>) {
         } else {
             "Esc 取消  ·  q 退出"
         };
-        vec![Line::from(label).yellow().bold(), Line::raw(help)]
+        vec![Line::from(label).yellow().bold(), shortcuts(help)]
     } else if app.linked_export.is_some() {
         let mut lines = vec![
-            Line::raw("Tab / ↑ ↓ 切换字段  ·  Ctrl+U 清空  ·  Esc 取消"),
-            Line::raw("F2 按路径创建密钥  ·  Enter 保存报告"),
+            shortcuts("Tab 切换字段  ·  Ctrl+U 清空  ·  Esc 取消"),
+            shortcuts("F2 按路径创建密钥  ·  Enter 保存报告"),
         ];
         if let Some(notice) = &app.notice {
             lines.insert(
@@ -2680,16 +2881,16 @@ fn controls(frame: &mut Frame, area: Rect, app: &App, busy: Option<&str>) {
         }
         lines
     } else if let Some(prompt) = &app.prompt {
-        let label = format!("{} › ", prompt.title());
+        let label = format!("{} > ", prompt.title());
         let text = display_bytes(prompt.text.as_bytes());
-        let input_width = usize::from(area.width).saturating_sub(2 + label.width() + "▏".width());
+        let input_width = usize::from(area.width).saturating_sub(3 + label.width());
         let mut lines = vec![
             Line::from(vec![
                 label.yellow().bold(),
                 Span::raw(prompt_tail(text, input_width)),
-                "▏".yellow(),
+                "_".yellow(),
             ]),
-            Line::raw("Enter 确认  ·  Ctrl+U 清空  ·  Esc 取消"),
+            shortcuts("Enter 确认  ·  Ctrl+U 清空  ·  Esc 取消"),
         ];
         if let Some(notice) = &app.notice {
             lines.insert(0, Line::from(notice.text.as_str()).fg(Color::LightRed));
@@ -2863,7 +3064,7 @@ fn controls(frame: &mut Frame, area: Rect, app: &App, busy: Option<&str>) {
                 Color::Green
             }));
         }
-        lines.extend(help.into_iter().map(Line::raw));
+        lines.extend(help.into_iter().map(shortcuts));
         if matches!(app.screen, Screen::Ranking | Screen::Scope | Screen::Keys)
             && app.notice.is_none()
         {
@@ -2877,14 +3078,14 @@ fn controls(frame: &mut Frame, area: Rect, app: &App, busy: Option<&str>) {
             } else {
                 "F7 验收  ·  h 节点状态  ·  a 增长对比  ·  e 导出  ·  E 关联导出"
             };
-            lines.push(Line::raw(extra));
+            lines.push(shortcuts(extra));
         }
         lines
     };
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: true })
-            .block(panel("操作")),
+            .block(Block::default().padding(Padding::horizontal(1))),
         area,
     );
 }
@@ -2925,7 +3126,7 @@ fn render_table<'a, const N: usize>(
     widths: [Constraint; N],
     rows: impl IntoIterator<Item = Row<'a>>,
 ) {
-    let header = Row::new(headers).style(Style::default().fg(Color::Cyan).bold());
+    let header = Row::new(headers).style(Style::default().fg(Color::White).bold());
     frame.render_widget(
         Table::new(rows, widths)
             .header(header)
@@ -2946,18 +3147,13 @@ fn message(frame: &mut Frame, area: Rect, title: &str, text: &str) {
 
 fn selected_row(row: Row<'_>, selected: bool) -> Row<'_> {
     if selected {
-        row.style(
-            Style::default()
-                .fg(Color::White)
-                .bg(Color::Rgb(32, 48, 57))
-                .bold(),
-        )
+        row.style(Style::default().fg(Color::White).bg(Color::Blue).bold())
     } else {
         row
     }
 }
 
-fn memory_label(bytes: impl Into<u128>) -> String {
+pub(super) fn memory_label(bytes: impl Into<u128>) -> String {
     const KIB: u128 = 1024;
     const MIB: u128 = KIB * KIB;
     const GIB: u128 = MIB * KIB;
@@ -2966,5 +3162,88 @@ fn memory_label(bytes: impl Into<u128>) -> String {
         bytes @ MIB.. => format!("{:.1} MiB", bytes as f64 / MIB as f64),
         bytes @ KIB.. => format!("{:.1} KiB", bytes as f64 / KIB as f64),
         bytes => format!("{bytes} B"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
+
+    fn app() -> App {
+        App::new(crate::Options::parse_from([
+            "redis-tui",
+            "--connection-form",
+            "--url",
+            "redis://127.0.0.1:6379",
+        ]))
+        .0
+    }
+
+    fn render(app: &App, width: u16, height: u16) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, app, None)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    // A double-width glyph occupies a symbol and a spacer in a terminal buffer.
+    fn text(buffer: &Buffer) -> String {
+        buffer
+            .content()
+            .iter()
+            .map(|cell| cell.symbol().trim())
+            .collect()
+    }
+
+    #[test]
+    fn migration_shortcut_is_reserved_even_with_a_notice() {
+        let mut app = app();
+        app.info("已保存连接".repeat(30));
+        for screen in [
+            Screen::Login,
+            Screen::Profiles,
+            Screen::Ranking,
+            Screen::Health,
+        ] {
+            app.screen = screen;
+            for (width, height) in [(52, 16), (80, 25), (110, 30)] {
+                let output = render(&app, width, height);
+                assert!(text(&output).contains("F10迁移"));
+                assert_eq!(output[(width - 1, 0)].bg, Color::Cyan);
+            }
+        }
+    }
+
+    #[test]
+    fn connection_fields_stay_aligned_and_mask_both_passwords() {
+        let mut app = app();
+        app.form.login.password = "redis-secret".into();
+        app.form.login.sentinel_password = "sentinel-secret".into();
+        app.form.login.url = "redis://name:url-secret@127.0.0.1:6379".into();
+        app.form.field = 7;
+        for (width, height) in [(80, 25), (110, 30)] {
+            let output = render(&app, width, height);
+            let visible = text(&output);
+            assert!(!visible.contains("secret"));
+            assert!(visible.contains("客户端私钥PEM"));
+            assert!(visible.contains("F3打开报告"));
+            let mut columns = output
+                .content()
+                .chunks(width as usize)
+                .filter_map(|row| row.iter().position(|cell| cell.symbol() == "*"));
+            let _url = columns.next().unwrap();
+            assert_eq!(columns.next().unwrap(), columns.next().unwrap());
+            let selected = output
+                .content()
+                .iter()
+                .find(|cell| cell.symbol() == ">")
+                .unwrap();
+            assert_eq!(selected.bg, Color::Blue);
+            assert_eq!(selected.fg, Color::White);
+        }
+        app.form.field = 11;
+        app.form.login.client_key = format!("{}文件.pem", "目录/".repeat(30));
+        assert!(text(&render(&app, 52, 16)).contains("文件.pem_"));
     }
 }

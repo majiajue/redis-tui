@@ -53,7 +53,7 @@ def exercise_terminal(client, environment, url, report, *, early_exit=None):
     from winpty import PtyProcess
     from terminal_fixture import terminal_view
 
-    dimensions = (30, 110)
+    dimensions = (25, 80) if early_exit == "\x1b" else (30, 110)
     command = [str(client)]
     if early_exit == "\x1b":
         command = [os.environ["COMSPEC"], "/d", "/c", "Start-Redis-TUI.cmd"]
@@ -95,6 +95,12 @@ def exercise_terminal(client, environment, url, report, *, early_exit=None):
     worker.start()
     try:
         expect("连接 Redis", "当前未连接 Redis", "127.0.0.1:6379")
+        if early_exit == "\x1b":
+            child.write("\x1b[21~")  # F10 in a classic 80-column terminal
+            expect("跨集群在线迁移", "命名连接")
+            child.write("\x1b")
+            expect("连接 Redis", "127.0.0.1:6379", "F10")
+            print("PASS Windows 80x25 launcher opens and closes the F10 migration screen", flush=True)
         if early_exit:
             quit_and_wait(early_exit)
             return

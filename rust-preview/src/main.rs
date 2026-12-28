@@ -12,6 +12,7 @@ mod key_detail;
 mod key_expectations;
 mod key_lookup;
 mod latency;
+mod migration_tui;
 mod profiles;
 mod redis_scan;
 mod report_diff;
@@ -3351,6 +3352,14 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, mut job: Option<Job>
             return Ok(());
         };
         match event {
+            Event::Key(key) if migration_tui::opens(app, key) => {
+                live_probe = None;
+                let outcome = migration_tui::open(terminal, &mut events, app).await?;
+                app.schedule_health_refresh();
+                if matches!(outcome, Outcome::Quit) {
+                    return Ok(());
+                }
+            }
             Event::Key(key) => match app.key(key, area) {
                 Ok(Outcome::Done(next)) => job = next,
                 Ok(Outcome::Quit) => return Ok(()),

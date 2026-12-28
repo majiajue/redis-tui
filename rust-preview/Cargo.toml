@@ -1,6 +1,6 @@
 [package]
 name = "redis-tui-rust"
-version = "1.36.0"
+version = "1.37.0"
 edition = "2024"
 publish = false
 description = "Redis terminal diagnostics, key management, and cross-cluster migration"

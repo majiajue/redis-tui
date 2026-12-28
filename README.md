@@ -8,13 +8,12 @@ Browse keys and diagnose standalone Redis, Redis Cluster, and Redis Sentinel fro
 
 ![Redis TUI key search and big-key ranking, captured from a disposable Redis cluster](docs/preview.png)
 
-## What's new in v1.36.0
+## What's new in v1.37.0
 
-- [Online cluster migration](#plan-a-live-migration) · Copy a Redis Cluster to an empty cluster and catch up with ongoing writes using RedisShake in Docker. Pause application writes for validation, review the report and switch traffic manually. The source stays intact.
-- [Delete one key](#delete-a-key) · In the Rust detail view, press **x** or **Delete** and type `DELETE` to confirm. **Esc** cancels.
-- [Windows startup and exit](#windows-executable) · The Windows ZIP includes a diagnostic launcher. The TUI handles console closure and disables QuickEdit while it runs to prevent a click from freezing input.
+- **[F10 live cluster migration](#migrate-in-the-rust-tui)** — Choose saved source and target connections in the Rust TUI. Follow full sync by shard, incremental lag in bytes, and pending writes. RedisShake runs in Docker and copies into an empty Redis 7+ cluster. The source stays online. Pause application writes for the final key count, value and TTL checks, then switch traffic manually.
+- **[Windows console layout](#windows-executable)** — A high-contrast selection bar, aligned Chinese fields and a fixed **F10** shortcut keep the current action visible in classic 80×25 CMD and Windows PowerShell windows. Wider windows add connection guidance and relative memory bars.
 
-[Download v1.36.0 for macOS, Linux, or Windows](https://github.com/majiajue/redis-tui/releases/tag/v1.36.0).
+[Download v1.37.0 for macOS, Linux, or Windows](https://github.com/majiajue/redis-tui/releases/tag/v1.37.0) · [Windows x64 ZIP](https://github.com/majiajue/redis-tui/releases/download/v1.37.0/Redis-TUI-1.37.0-windows-x86_64.zip)
 
 ## Quick start
 
@@ -44,6 +43,8 @@ Enter a standalone or cluster endpoint and credentials at the prompt. The client
 
 Extract the Windows x64 Rust ZIP and double-click **redis-tui-rust.exe** on Windows 10 or 11. The console opens your connection form or saved connections. The executable runs directly with the Windows system libraries and uses the same controls as the macOS and Linux Rust clients.
 
+For **F10** migration, run the Rust executable in CMD or Windows PowerShell. The separate PowerShell script has its own menus. Use at least 80 columns and 25 rows for comfortable viewing. The migration screen requires 64×20 or larger. Resizing below that limit hides the controls while replication continues. Normal browsing requires no Docker installation.
+
 On Windows Server, extract the **entire ZIP** and try **Start-Redis-TUI.cmd** if the window closes immediately. It runs the executable in the foreground and shows the error, exit code and Windows version for up to 15 seconds on failure. For a persistent console, open PowerShell in the extracted folder and run `.\redis-tui-rust.exe --connection-form`. Use **Ctrl+C** to quit, **Esc** to leave the initial connection form, or **q** from the ranking screen. Normal exit closes the client without a pause.
 
 Build a Windows x64 ZIP and its SHA-256 checksum from the repository root with Docker Buildx.
@@ -57,9 +58,9 @@ docker buildx build --file rust-preview/windows/Dockerfile --output type=local,d
 Use `uname -m` to select the `x86_64` or `aarch64` archive. The executable is statically linked and runs directly from the extracted directory. This example verifies the x86-64 archive using `SHA256SUMS` from the same release.
 
 ```bash
-awk '$2 == "Redis-TUI-1.36.0-linux-x86_64.tar.gz"' SHA256SUMS | sha256sum -c
-tar -xzf Redis-TUI-1.36.0-linux-x86_64.tar.gz
-./Redis-TUI-1.36.0-linux-x86_64/redis-tui-rust --connection-form
+awk '$2 == "Redis-TUI-1.37.0-linux-x86_64.tar.gz"' SHA256SUMS | sha256sum -c
+tar -xzf Redis-TUI-1.37.0-linux-x86_64.tar.gz
+./Redis-TUI-1.37.0-linux-x86_64/redis-tui-rust --connection-form
 ```
 
 The Linux and macOS clients use the same controls and options. On Linux, TLS uses the system trust store or the CA supplied by `--ca-cert`.
@@ -72,7 +73,7 @@ docker buildx build --platform linux/amd64 --file rust-preview/linux/Dockerfile 
 
 ## macOS app
 
-[Download the macOS universal ZIP](https://github.com/majiajue/redis-tui/releases/latest). The v1.36.0 ZIP uses a local signature. Gatekeeper can block downloads until they have a Developer ID signature and a notarization ticket. [Apple distribution guidance](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+[Download the macOS universal ZIP](https://github.com/majiajue/redis-tui/releases/latest). The v1.37.0 ZIP uses a local signature. Gatekeeper can block downloads until they have a Developer ID signature and a notarization ticket. [Apple distribution guidance](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
 
 Extract the macOS ZIP and double-click **Redis TUI.app**. The universal app runs on Apple silicon and Intel Macs. It bundles the native client and needs no installer, Rust, Python, `redis-cli`, or Docker to connect to an existing server.
 
@@ -100,6 +101,7 @@ The bundled `redis-tui-rust` executable also accepts CLI options. Use `--url` fo
 | Open a saved timeline | Press **F3** from the connection form or named connections, paste the report path, and press **Enter**. Press **F3** again in replay to switch reports. |
 | Compare two saved reports | Press **F6** from the connection form, named connections, or offline replay. Enter the earlier report path, then the later one. Use **/** to search the comparison and **Esc** to return. |
 | Save linked reports for later comparison | After sampling or reading node status, press **Shift+E**. Fill in the series, key path, and JSON path. Use **F2** to create a new key file or reuse an existing key. Press **Enter** to save the report. |
+| Migrate between clusters | Press **F10** from login, saved connections, ranking or node status. [Check migration prerequisites](#plan-a-live-migration) before starting. |
 | Browse Keys | Use **b** to search, **f** for a literal prefix, **y** to filter by type, and **g** to open an exact Key. Press **]** to continue or **[** to revisit a cached batch. Use **Enter** to inspect the selected Key. |
 | Delete a key | From the value view press **x** or **Delete**, then type **DELETE** and press **Enter**. This removes the entire key, including every field or entry. **Esc** cancels. |
 | Verify Keys before a rollout | From ranking, sampling scope, Key browsing, or node status, press **F7** and paste the rules file path. Use **f** to filter outcomes, **Enter** to inspect expected and observed values, and **e** to save a redacted result. |
@@ -327,14 +329,29 @@ Each Key is capped at a 4 MiB memory estimate and a 4 MiB serialized payload. An
 
 ### Plan a live migration
 
-The Rust CLI runs a full sync followed by incremental replication between two Redis 7+ clusters in DB 0. To copy a short list into an existing database and skip name conflicts, use [selected key copy](#copy-selected-keys-between-clusters). Redis TUI starts a pinned RedisShake container and checks per-primary replication offsets and writer queues. Use an **empty, dedicated target** and keep applications connected to the source while sync runs. The source connection reads Redis metadata and the replication stream. RedisShake writes the target only. [RedisShake sync reader](https://tair-opensource.github.io/RedisShake/en/reader/sync_reader.html)
+The Rust client runs a full sync followed by incremental replication between two Redis 7+ clusters in DB 0. To copy a short list into an existing database and skip name conflicts, use [selected key copy](#copy-selected-keys-between-clusters). Redis TUI starts a pinned RedisShake container and checks per-primary replication offsets and writer queues. Use an **empty, dedicated target** and keep applications connected to the source while sync runs. The source connection reads Redis metadata and the replication stream. RedisShake writes the target only. [RedisShake sync reader](https://tair-opensource.github.io/RedisShake/en/reader/sync_reader.html)
 
-Both clusters must have all slots assigned, stable primary nodes and distinct advertised addresses. Use direct `redis://` endpoints on a trusted private network and a user-defined Docker network that reaches the advertised Redis addresses. The source ACL needs `PSYNC`, `REPLCONF` and the discovery and verification commands. The target ACL needs to apply the replicated commands and serve verification reads. With ACL passwords, use `--password-env` and `--target-password-env`. The client passes credentials over stdin to a temporary in-memory configuration inside the container. Use `--cluster-map` and `--target-cluster-map` when the Rust client needs different dial addresses from the engine.
+Both clusters must have all slots assigned, stable primary nodes and distinct advertised addresses. Use direct `redis://` endpoints on a trusted private network and a user-defined Docker network that reaches the advertised Redis addresses. The source ACL needs `PSYNC`, `REPLCONF` and the discovery and verification commands. The target ACL needs to apply the replicated commands and serve verification reads. For CLI authentication, use `--password-env` and `--target-password-env`. The client passes credentials over stdin to a temporary in-memory configuration inside the container. Use `--cluster-map` and `--target-cluster-map` when the Rust client needs different dial addresses from the engine.
+
+Prepare the pinned RedisShake image on the machine running Redis TUI. Windows needs a Docker engine that runs Linux containers for this operation.
+
+```bash
+docker pull ghcr.io/tair-opensource/redisshake@sha256:72540833ee37c05c63d45f8ccb6122bc83f067442ea1e934d1793b6dedec4e2e
+```
+
+#### Migrate in the Rust TUI
+
+1. Save each connection with **Shift+S** after connecting. Press **F10** from login, saved connections, big-key ranking or node status. Type a name or address to filter. Pick the source, then the target with the arrow keys and **Enter**.
+2. Enter the private Docker network. **Tab** moves through the two masked passwords, optional address maps and time limit. **Enter** runs read-only preflight. Check the direction, endpoints and key counts. Type `MIGRATE` and press **Enter** to start. The client verifies cluster identity and target emptiness again.
+3. Track completed source shards, keys on each side, replication backlog in bytes and unacknowledged commands. **Up/Down** selects a shard. A dash means the measurement is unavailable. Zero backlog alone does not authorize cutover.
+4. At **等待停写**, pause writes outside Redis TUI and drain in-flight requests. Press **v**, type `WRITES FENCED` and press **Enter**. Keep the fence active until validation passes and you have switched traffic manually. The TUI needs no signal file.
+5. Review counts, serialized values and expiry checks. **禁止切流** means keep traffic on the source. To abort a running migration, press **Esc**, type `STOP` and press **Enter**. This stops replication and leaves any copied data on the target.
+
+#### Migrate from the CLI
 
 Save two profiles named `source` and `target`. Replace `redis-migration` below with your existing private Docker network. The first Redis TUI command runs a read-only preflight. Only `--apply-migration` starts the container, confirms primary identities and an empty target from inside its network, then starts replication. The default deadline is 30 minutes. Override it with `--migration-seconds` (10–86400).
 
 ```bash
-docker pull ghcr.io/tair-opensource/redisshake@sha256:72540833ee37c05c63d45f8ccb6122bc83f067442ea1e934d1793b6dedec4e2e
 redis-tui-rust --profile source --target-profile target --migrate-cluster
 redis-tui-rust --profile source --target-profile target --migrate-cluster \
   --apply-migration --migration-network redis-migration \
@@ -349,6 +366,8 @@ redis-tui-rust --profile source --target-profile target --migrate-cluster \
    ```
 
 3. Keep the fence active through validation and the application cutover. Once the engine catches up to the fence, Redis TUI stops it and compares counts, serialized values and absolute expiry times. Switch the application endpoint after reviewing `ready_to_cut_over: true` and its redacted per-shard offsets. If the command exits nonzero, the report is missing, or validation is blocked, keep traffic on the source. Exit code **2** signals a blocked migration. The target may contain partial data. Inspect the report and use a fresh empty target if replication needs to restart.
+
+#### Limits and rollback
 
 The engine is limited to 2,000 commands per second per target primary. Verification supports up to 100,000 keys and 4 MiB per key for both estimated memory and serialized size, with a 1-second TTL tolerance. A change in replication offsets during verification (even a heartbeat), expiring keys or different serialization of equivalent values can block validation. Allow enough time for validation before scheduling the fence. Retain the source for rollback and reconcile writes made after the cutover before routing traffic back.
 
@@ -474,13 +493,24 @@ Saved profiles can be opened with `bash bin/redis-tui.sh --profile "name"` or `.
 
 ### Rust 客户端
 
+**Windows 界面**　请在传统 CMD 或 Windows PowerShell 中运行 `redis-tui-rust.exe`。推荐窗口大小为 80 列 × 25 行或更大。蓝底白字标出选中行，中文字段按显示宽度对齐，右上角保留 **F10 迁移** 入口。窗口小于 64×20 时请放大窗口，运行中的迁移会继续。独立的 PowerShell 脚本仍使用原有菜单。
+
 1. macOS 解压后双击 [Redis TUI.app](#macos-app)，Windows 双击 [redis-tui-rust.exe](#windows-executable)，Linux 在解压目录运行 [`./redis-tui-rust --connection-form`](#linux-executable)。输入 Redis 地址和凭据，或选择已保存的连接。
 2. 在大 Key 排行按 **f** 设置前缀，按 **b** 浏览 Key，按 **D** 盘点 DB 或分片。浏览时按 **]** 继续扫描，按 **[** 回看最近一批，按 **t** 回到排行。
-3. 在 v1.36.0 按 **h** 打开节点状态，选择节点后按 **w** 查看[连接压力](#connection-pressure)。用 **Tab** 切换排行和详情，用 **r** 刷新并查看变化。
-4. [按清单复制](#copy-selected-keys-between-clusters)保留源 Key，跳过目标同名 Key。[跨集群在线迁移](#plan-a-live-migration)要求两个 Redis 7+ 集群和独占空目标库。先运行 `--migrate-cluster` 预检，加 `--apply-migration` 后通过 Docker 运行 RedisShake，源库可继续读写。
-5. 全量同步和增量追平后，在应用侧暂停写入，等在途请求完成再创建 `WRITES FENCED` 信号文件。保持停写，核对数量、值和过期时间。仅在报告显示 `ready_to_cut_over: true` 后手动切流。工具保留源库，不会自动切流。
+3. 按 **h** 打开节点状态，选择节点后按 **w** 查看[连接压力](#connection-pressure)。用 **Tab** 切换排行和详情，用 **r** 刷新并查看变化。
+4. [按清单复制](#copy-selected-keys-between-clusters)保留源 Key，跳过目标同名 Key。[跨集群在线迁移](#plan-a-live-migration)要求两个 Redis 7+ 集群和独占空目标库。命令行先运行 `--migrate-cluster` 预检，加 `--apply-migration` 后通过 Docker 运行 RedisShake，源库可继续读写。
+5. 全量同步和增量追平后，在应用侧暂停写入，等在途请求完成再为 CLI 创建内容为 `WRITES FENCED` 的信号文件。保持停写，核对数量、值和过期时间。仅在报告显示 `ready_to_cut_over: true` 后手动切流。工具保留源库，不会自动切流。
 6. 在值详情按 **x** 或 **Delete**，输入 **DELETE** 并回车确认[删除整个 Key](#delete-a-key)，包括集合内的所有成员。按 **Esc** 取消。
 7. Windows Server 双击闪退时，完整解压后运行 `Start-Redis-TUI.cmd` 查看错误码和系统版本。按 **Ctrl+C** 退出，或在排行页按 **q**。
+
+### F10 跨集群在线迁移（Rust v1.37.0）
+
+先按[迁移准备说明](#plan-a-live-migration)拉取指定的 RedisShake 镜像。在线迁移需要支持 Linux 容器的 Docker 环境。普通浏览和诊断不需要 Docker。
+
+1. 连接集群后用 **Shift+S** 保存命名连接。在登录、命名连接、大 Key 排行或节点状态页按 **F10**，依次选源集群和独占空目标集群。
+2. 填写私有 Docker 网络名，按 **Tab** 填写密码、可选映射文件和超时秒数。按 **Enter** 只读预检，核对方向后输入 `MIGRATE` 并回车。
+3. 看已完成主分片、两端 Key 数、各分片复制积压字节和待确认命令数。`--` 表示暂无数据。显示「等待停写」后在应用侧暂停写入，等在途请求完成再按 **v**，输入 `WRITES FENCED` 并回车，界面模式无需信号文件。
+4. 保持停写，核对数量、值和过期时间。看到「校验通过」后手动切流。「禁止切流」时继续使用源库。运行中按 **Esc** 并输入 `STOP` 可以中止，已写入目标的数据会保留。
 
 ### Bash 和 PowerShell
 

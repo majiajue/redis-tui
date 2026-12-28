@@ -1024,7 +1024,7 @@ dependencies = [
 
 [[package]]
 name = "redis-tui-rust"
-version = "1.36.0"
+version = "1.37.0"
 dependencies = [
  "anyhow",
  "clap",
