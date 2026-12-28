@@ -4,9 +4,15 @@
 
 Browse keys and diagnose standalone Redis, Redis Cluster, and Redis Sentinel from your terminal. Find keys by prefix, page through collections, and rank memory-heavy keys by node within a bounded sample. The Rust client for macOS, Linux and Windows can also migrate a live cluster or delete one confirmed key. Bash and native Windows PowerShell clients are also available.
 
-[Downloads](https://github.com/majiajue/redis-tui/releases) · [中文快速上手](#中文快速上手) · [Windows executable](#windows-executable) · [PowerShell ZIP](./redis-tui-powershell.zip?raw=true) · [macOS app](#macos-app) · [Linux executable](#linux-executable)
+[Downloads](https://github.com/majiajue/redis-tui/releases) · [Quick start](#quick-start) · [中文快速上手](#中文快速上手) · [Windows executable](#windows-executable) · [PowerShell ZIP](./redis-tui-powershell.zip?raw=true) · [macOS app](#macos-app) · [Linux executable](#linux-executable)
 
-![Redis TUI key search and big-key ranking, captured from a disposable Redis cluster](docs/preview.png)
+## Screenshots
+
+![F10 migration preflight shows 1,020 keys in orders-east and confirms that the target cluster orders-west is empty.](docs/screenshots/01-f10-live-migration.png)
+
+![All three shards have synced with zero lag. With writes paused, 1,020 keys passed value and TTL checks before manual cutover.](docs/screenshots/02-sync-and-cutover.png)
+
+![The 80×25 Windows console layout highlights the selected key and keeps memory usage, TTLs and keyboard shortcuts visible.](docs/screenshots/03-windows-console.png)
 
 ## What's new in v1.37.0
 
